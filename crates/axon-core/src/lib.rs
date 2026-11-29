@@ -41,8 +41,8 @@ pub struct AgentConfig {
     pub system_prompt: Option<String>,
     /// The built-in tools offered to the model, by name; None offers all.
     pub tools: Option<Vec<String>>,
-    /// MCP tools that run without asking, by name; every other MCP tool asks.
-    pub allow: Vec<String>,
+    /// MCP servers every session starts, next to the ones a client sends.
+    pub mcp_servers: Vec<McpServer>,
 }
 
 /// The names of the built-in tools.
@@ -104,7 +104,8 @@ impl SessionFactory for CoreFactory {
             .iter()
             .map(|tool| tools::name(tool).to_string())
             .collect();
-        let mcp = mcp::start(mcp_servers, cwd.clone(), taken, self.agent.allow.clone());
+        let configured = self.agent.mcp_servers.clone();
+        let mcp = mcp::start(mcp_servers, configured, cwd.clone(), taken);
         Ok(session::spawn(
             Agent {
                 client: ModelClient::new(&self.config),
@@ -250,6 +251,35 @@ mod tests {
         assert!(body.get("tools").is_none(), "{body}");
         let system = body["messages"][0]["content"].as_str().unwrap();
         assert!(system.starts_with("You are Axon"), "{system}");
+    }
+
+    #[tokio::test]
+    async fn every_session_starts_the_profiles_mcp_servers() {
+        let server = MockServer::start().await;
+        respond(&server, reply(&["Hi"])).await;
+        let agent = AgentConfig {
+            mcp_servers: vec![McpServer {
+                name: "gone".into(),
+                command: "/no/such/server".into(),
+                args: vec![],
+                env: vec![],
+                allow: vec![],
+            }],
+            ..AgentConfig::default()
+        };
+        let (factory, _root) = factory_with(api_url(&server), agent);
+        // Like the TUI: the frontend sends no servers of its own.
+        let mut handle = factory
+            .new_session(".".into(), Resume::New, vec![])
+            .unwrap();
+        handle.events.recv().await;
+
+        let events = prompt(&mut handle, "hi").await;
+
+        let Event::Error { message } = &events[0] else {
+            panic!("{events:?}")
+        };
+        assert!(message.starts_with("MCP server gone: "), "{message}");
     }
 
     #[tokio::test]

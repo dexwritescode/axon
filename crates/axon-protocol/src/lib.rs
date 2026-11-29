@@ -150,6 +150,8 @@ pub struct McpServer {
     pub args: Vec<String>,
     /// Set on top of Axon's own environment.
     pub env: Vec<(String, String)>,
+    /// Its tools that run without asking; every other tool asks first.
+    pub allow: Vec<String>,
 }
 
 /// What a frontend holds: a session's command sender and event receiver.

@@ -1,13 +1,16 @@
 //! Axon's configuration, read from env vars and the profile file
 //! `AXON_PROFILE` names. The only place config is read.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use axon_core::{AgentConfig, Backend, ModelConfig, RequestPause};
+use axon_protocol::McpServer;
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 
 /// Everything Axon's env vars and profile configure.
 #[derive(Debug)]
@@ -128,6 +131,22 @@ fn model(lookup: impl Fn(&str) -> Option<String>) -> Result<ModelConfig, ConfigE
 struct Profile {
     system_prompt: Option<String>,
     tools: Option<Vec<String>>,
+    /// The old top-level allow list, read only to point to its new place.
+    allow: Option<IgnoredAny>,
+    #[serde(default)]
+    mcp_servers: BTreeMap<String, ServerEntry>,
+}
+
+/// An `[mcp_servers.<name>]` entry: a stdio server, as in Claude Code's
+/// `mcpServers`, plus the tools that run without asking.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServerEntry {
+    command: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
     #[serde(default)]
     allow: Vec<String>,
 }
@@ -143,12 +162,16 @@ fn agent(lookup: impl Fn(&str) -> Option<String>) -> Result<AgentConfig, ConfigE
         message,
     };
     let text = fs::read_to_string(&path).map_err(|e| error(e.to_string()))?;
-    profile(&text).map_err(error)
+    profile(&text, lookup).map_err(error)
 }
 
-/// Parse a profile, checking that it names only built-in tools.
-fn profile(text: &str) -> Result<AgentConfig, String> {
+/// Parse a profile, checking that it names only built-in tools, and fill
+/// in the `${VAR}`s of its servers from `lookup`.
+fn profile(text: &str, lookup: impl Fn(&str) -> Option<String>) -> Result<AgentConfig, String> {
     let profile: Profile = toml::from_str(text).map_err(|e| e.to_string())?;
+    if profile.allow.is_some() {
+        return Err("allow moved into each server: [mcp_servers.<name>] allow = [...]".into());
+    }
     if let Some(tools) = &profile.tools {
         let known = axon_core::tool_names();
         if let Some(unknown) = tools.iter().find(|tool| !known.contains(tool)) {
@@ -158,11 +181,76 @@ fn profile(text: &str) -> Result<AgentConfig, String> {
             ));
         }
     }
+    let mcp_servers = profile
+        .mcp_servers
+        .into_iter()
+        .map(|(name, entry)| {
+            server(&name, entry, &lookup).map_err(|e| format!("mcp_servers.{name}: {e}"))
+        })
+        .collect::<Result<_, _>>()?;
     Ok(AgentConfig {
         system_prompt: profile.system_prompt,
         tools: profile.tools,
-        allow: profile.allow,
+        mcp_servers,
     })
+}
+
+/// The server `name` that `entry` describes, its `${VAR}`s filled in.
+fn server(
+    name: &str,
+    entry: ServerEntry,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<McpServer, String> {
+    let fill = |text: &str| expand(text, lookup);
+    let command = fill(&entry.command)?;
+    if command.is_empty() {
+        return Err("command is empty".into());
+    }
+    Ok(McpServer {
+        name: name.into(),
+        command: command.into(),
+        args: entry
+            .args
+            .iter()
+            .map(|arg| fill(arg))
+            .collect::<Result<_, _>>()?,
+        env: entry
+            .env
+            .iter()
+            .map(|(key, value)| Ok((key.clone(), fill(value)?)))
+            .collect::<Result<_, String>>()?,
+        allow: entry.allow,
+    })
+}
+
+/// `text` with each `${VAR}` replaced by the variable's value, and each
+/// `${VAR:-default}` by its value or, when unset, the default. A `$` not
+/// followed by `{` is kept as it is.
+fn expand(text: &str, lookup: &impl Fn(&str) -> Option<String>) -> Result<String, String> {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("${") {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 2..];
+        let end = after
+            .find('}')
+            .ok_or_else(|| format!("unclosed ${{ in {text}"))?;
+        let (var, default) = match after[..end].split_once(":-") {
+            Some((var, default)) => (var, Some(default)),
+            None => (&after[..end], None),
+        };
+        if var.is_empty() {
+            return Err(format!("a variable name is missing in {text}"));
+        }
+        match (lookup(var), default) {
+            (Some(value), _) => out.push_str(&value),
+            (None, Some(default)) => out.push_str(default),
+            (None, None) => return Err(format!("{var} is not set")),
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
 }
 
 /// `AXON_PASTE_TOKEN_CHARS`, when set.
@@ -320,7 +408,7 @@ mod tests {
     #[test]
     fn a_profile_sets_the_system_prompt_and_tools() {
         let text = "system_prompt = \"\"\"\nYou are BUDDY.\nBe brief.\"\"\"\ntools = [\"read_file\", \"grep\"]";
-        let config = profile(text).unwrap();
+        let config = profile(text, no_vars).unwrap();
 
         assert_eq!(
             config.system_prompt.as_deref(),
@@ -329,31 +417,134 @@ mod tests {
         assert_eq!(config.tools, Some(vec!["read_file".into(), "grep".into()]));
     }
 
-    #[test]
-    fn a_profile_names_the_mcp_tools_that_run_without_asking() {
-        let config = profile("allow = [\"get_time\", \"open_app\"]").unwrap();
+    fn no_vars(_: &str) -> Option<String> {
+        None
+    }
 
-        assert_eq!(config.allow, ["get_time", "open_app"]);
+    #[test]
+    fn a_profile_lists_mcp_servers_by_name_with_the_tools_that_run_without_asking() {
+        let text = r#"
+[mcp_servers.unreal-mcp]
+command = "uv"
+args = ["--directory", "/path/to/unreal-mcp", "run", "unreal_mcp_server.py"]
+env = { TZ = "UTC", LOG = "info" }
+allow = ["get_actors"]
+
+[mcp_servers.buddy-tools]
+command = "/bin/buddy-tools"
+"#;
+        let config = profile(text, no_vars).unwrap();
+
+        assert_eq!(
+            config.mcp_servers,
+            [
+                McpServer {
+                    name: "buddy-tools".into(),
+                    command: "/bin/buddy-tools".into(),
+                    args: vec![],
+                    env: vec![],
+                    allow: vec![],
+                },
+                McpServer {
+                    name: "unreal-mcp".into(),
+                    command: "uv".into(),
+                    args: vec![
+                        "--directory".into(),
+                        "/path/to/unreal-mcp".into(),
+                        "run".into(),
+                        "unreal_mcp_server.py".into()
+                    ],
+                    env: vec![("LOG".into(), "info".into()), ("TZ".into(), "UTC".into())],
+                    allow: vec!["get_actors".into()],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_servers_vars_are_filled_in_from_the_environment() {
+        let text = r#"
+[mcp_servers.buddy-tools]
+command = "${HOME}/bin/uv"
+args = ["--directory", "${BUDDY_DIR}", "run", "x-${MODE:-prod}.py", "$5"]
+env = { TOKEN = "Bearer ${TOKEN}" }
+"#;
+        let vars = |name: &str| match name {
+            "HOME" => Some("/home/u".into()),
+            "BUDDY_DIR" => Some("/src/buddy".into()),
+            "TOKEN" => Some("t0k".into()),
+            _ => None,
+        };
+
+        let server = profile(text, vars).unwrap().mcp_servers.remove(0);
+
+        assert_eq!(server.command, PathBuf::from("/home/u/bin/uv"));
+        assert_eq!(
+            server.args,
+            ["--directory", "/src/buddy", "run", "x-prod.py", "$5"]
+        );
+        assert_eq!(server.env, [("TOKEN".into(), "Bearer t0k".into())]);
+    }
+
+    #[test]
+    fn an_unset_var_without_a_default_names_the_server_and_the_var() {
+        let text = "[mcp_servers.scope]\ncommand = 'scope'\nenv = { T = '${SCOPE_TOKEN}' }";
+        assert_eq!(
+            profile(text, no_vars).unwrap_err(),
+            "mcp_servers.scope: SCOPE_TOKEN is not set"
+        );
+
+        let nameless = "[mcp_servers.scope]\ncommand = 'a${}b'";
+        assert_eq!(
+            profile(nameless, no_vars).unwrap_err(),
+            "mcp_servers.scope: a variable name is missing in a${}b"
+        );
+
+        let unclosed = "[mcp_servers.scope]\ncommand = '${HOME'";
+        assert_eq!(
+            profile(unclosed, no_vars).unwrap_err(),
+            "mcp_servers.scope: unclosed ${ in ${HOME"
+        );
+    }
+
+    #[test]
+    fn a_server_needs_a_command_and_known_fields() {
+        let empty = profile("[mcp_servers.x]\ncommand = ''", no_vars).unwrap_err();
+        assert_eq!(empty, "mcp_servers.x: command is empty");
+
+        let missing = profile("[mcp_servers.x]\nargs = []", no_vars).unwrap_err();
+        assert!(missing.contains("missing field `command`"), "{missing}");
+
+        let typo = profile("[mcp_servers.x]\ncommand = 'x'\nalow = []", no_vars).unwrap_err();
+        assert!(typo.contains("alow"), "{typo}");
+    }
+
+    #[test]
+    fn the_old_top_level_allow_points_to_its_new_place() {
+        assert_eq!(
+            profile("allow = ['get_time']", no_vars).unwrap_err(),
+            "allow moved into each server: [mcp_servers.<name>] allow = [...]"
+        );
     }
 
     #[test]
     fn a_profile_may_leave_fields_out_or_turn_every_tool_off() {
-        assert_eq!(profile("").unwrap(), AgentConfig::default());
-        assert_eq!(profile("tools = []").unwrap().tools, Some(vec![]));
+        assert_eq!(profile("", no_vars).unwrap(), AgentConfig::default());
+        assert_eq!(profile("tools = []", no_vars).unwrap().tools, Some(vec![]));
     }
 
     #[test]
     fn an_unknown_field_or_tool_in_a_profile_is_an_error() {
-        let typo = profile("sytem_prompt = 'hi'").unwrap_err();
+        let typo = profile("sytem_prompt = 'hi'", no_vars).unwrap_err();
         assert!(typo.contains("sytem_prompt"), "{typo}");
 
-        let tool = profile("tools = ['rm']").unwrap_err();
+        let tool = profile("tools = ['rm']", no_vars).unwrap_err();
         assert!(
             tool.starts_with("unknown tool: rm; the tools are read_file,"),
             "{tool}"
         );
 
-        let syntax = profile("tools = [").unwrap_err();
+        let syntax = profile("tools = [", no_vars).unwrap_err();
         assert!(syntax.contains("line 1"), "{syntax}");
     }
 
