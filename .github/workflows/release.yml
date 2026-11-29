@@ -1,19 +1,14 @@
 name: Release
 
 # A merged PR releases only when labelled release:patch, :minor or :major. A
-# weekly or manual run releases a patch if anything merged since the last
-# release. The action commits the release version to Cargo.toml (tagged), then
-# the next -dev version, and pushes both to main with the release App's token
-# (a bypass actor on main's ruleset).
+# manual run releases a patch if anything merged since the last release. The
+# action commits the release version to Cargo.toml (tagged), then the next -dev
+# version, and pushes both to main with the release App's token (a bypass actor
+# on main's ruleset).
 
 on:
   push:
     branches: ["main"]
-  schedule:
-    - cron: '17 3 * * 1'
-      timezone: America/Toronto
-    - cron: '37 6 * * 1'
-      timezone: America/Toronto
   workflow_dispatch:
 
 jobs:
@@ -22,8 +17,8 @@ jobs:
     # and cancels a waiting release.
     if: ${{ github.ref == 'refs/heads/main' && !startsWith(github.event.head_commit.message, 'Next development version') }}
     concurrency:
-      # Weekly and manual runs wait in their own group, so they never replace a waiting merge.
-      group: release-${{ github.event_name == 'push' && 'merge' || 'weekly' }}
+      # Manual runs wait in their own group, so they never replace a waiting merge.
+      group: release-${{ github.event_name == 'push' && 'merge' || 'manual' }}
       cancel-in-progress: false
     runs-on: ubuntu-latest
     steps:
