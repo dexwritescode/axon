@@ -23,7 +23,7 @@ A merged PR releases only when it is labelled:
 | `release:major` | Major |
 | `release:skip` | None at merge (the default when unlabelled) |
 
-A weekly run releases a patch if anything merged since the last release, labelled or not. It can also be started by hand from the Actions tab.
+A run started by hand from the Actions tab releases a patch if anything merged since the last release.
 
 Leave most PRs unlabelled. `release:minor` is only for a big rollout the maintainer announces. `release:major` waits for 1.0.
 
