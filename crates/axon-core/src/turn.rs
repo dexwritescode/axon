@@ -305,7 +305,7 @@ impl Agent {
         Ok(outcome)
     }
 
-    /// Run a call to an MCP tool, asking first unless the profile allows it.
+    /// Run a call to an MCP tool, asking first unless its server's `allow` lists it.
     async fn run_mcp(
         &self,
         call: &ToolCall,

@@ -20,11 +20,12 @@ A session runs one prompt at a time. A prompt sent while another runs is an erro
 
 ## MCP servers
 
-Axon starts the stdio MCP servers the editor sends with `session/new`, in the session's working directory, and stops them when the session ends. Their tools are offered next to the built-in ones, under their own names.
+Axon starts the stdio MCP servers the editor sends with `session/new`, and those a [profile](profiles.md#mcp-servers) lists, in the session's working directory, and stops them when the session ends. Their tools are offered next to the built-in ones, under their own names.
 
+- A profile server with the same name as one the editor sent is left out, with an error message.
 - A tool with the same name as one already offered is skipped.
 - A server that fails to start, or a skipped tool, is reported as an error message. The session goes on without it.
 - A call runs until it answers, the turn is cancelled, or 60 s pass. The model gets the call's text content.
 - HTTP and SSE servers are ignored, with a note on stderr.
 
-MCP tools ask for approval before they run, unless a [profile](profiles.md) lists them in `allow`.
+MCP tools ask for approval before they run. A profile server's `allow` lists the tools of its own that run without asking; ACP can't send one, so the editor's servers always ask.

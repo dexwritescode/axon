@@ -294,6 +294,7 @@ name = "axon-config"
 version = "0.6.3-dev"
 dependencies = [
  "axon-core",
+ "axon-protocol",
  "serde",
  "tempfile",
  "thiserror",

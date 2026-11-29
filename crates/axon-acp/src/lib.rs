@@ -273,6 +273,8 @@ fn stdio_servers(servers: Vec<AcpMcpServer>) -> Vec<McpServer> {
                     .into_iter()
                     .map(|variable| (variable.name, variable.value))
                     .collect(),
+                // ACP has no way to send one, so every tool asks.
+                allow: vec![],
             }),
             _ => {
                 eprintln!("axon: only stdio MCP servers are supported; ignoring one");
@@ -611,6 +613,7 @@ mod tests {
                 command: "/bin/buddy-tools".into(),
                 args: vec!["--quiet".into()],
                 env: vec![("TZ".into(), "UTC".into())],
+                allow: vec![],
             }]
         );
     }

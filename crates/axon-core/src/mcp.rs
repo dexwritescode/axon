@@ -1,8 +1,9 @@
 //! MCP servers a session starts: their tools are offered next to the
 //! built-in ones and run on the server that offered them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
 
 use async_openai::types::chat::ChatCompletionTools;
@@ -35,8 +36,8 @@ pub(crate) struct Mcp {
     servers: Vec<Client>,
     /// The index in `servers` of each offered tool's server, by tool name.
     tools: HashMap<String, usize>,
-    /// Tools that run without asking.
-    allow: Vec<String>,
+    /// Offered tools that run without asking: their server allows them.
+    allow: HashSet<String>,
 }
 
 /// What starting a session's MCP servers gave.
@@ -49,29 +50,56 @@ pub(crate) struct Started {
     pub(crate) errors: Vec<String>,
 }
 
-/// Start `servers` in `cwd` and offer their tools, except those named
-/// like a tool in `taken` (the tools already offered). `allow` names the
-/// tools that run without asking.
+/// A started server's name and allow list, with the tools it lists or
+/// why it couldn't start.
+type Outcome = (String, Vec<String>, Listed);
+
+/// Start the servers a client `sent` and the `configured` ones in `cwd`,
+/// and offer their tools, except those named like a tool in `taken` (the
+/// tools already offered). A configured server named like a sent one is
+/// left out, saying so.
 pub(crate) async fn start(
-    servers: Vec<McpServer>,
+    sent: Vec<McpServer>,
+    configured: Vec<McpServer>,
     cwd: PathBuf,
     taken: Vec<String>,
-    allow: Vec<String>,
 ) -> Started {
-    let listed = join_all(servers.into_iter().map(|server| {
+    let (servers, shadowed) = merge(sent, configured);
+    let outcomes = join_all(servers.into_iter().map(|server| {
         let cwd = &cwd;
         async move {
             let name = server.name.clone();
+            let allow = server.allow.clone();
             let listed = match tokio::time::timeout(START_TIMEOUT, connect(server, cwd)).await {
                 Ok(Ok(client)) => list(client).await,
                 Ok(Err(e)) => Err(e),
                 Err(_) => Err(timed_out(START_TIMEOUT)),
             };
-            (name, listed)
+            (name, allow, listed)
         }
     }))
     .await;
-    offer(listed, taken, allow)
+    let mut started = offer(outcomes, taken);
+    started.errors.splice(0..0, shadowed);
+    started
+}
+
+/// The `sent` servers, then the `configured` ones whose names aren't
+/// taken by a sent one; and a message for each configured one left out.
+fn merge(sent: Vec<McpServer>, configured: Vec<McpServer>) -> (Vec<McpServer>, Vec<String>) {
+    let mut servers = sent;
+    let mut shadowed = Vec::new();
+    for server in configured {
+        if servers.iter().any(|sent| sent.name == server.name) {
+            shadowed.push(format!(
+                "MCP server {}: the client sent one with this name, so the configured one is left out",
+                server.name
+            ));
+        } else {
+            servers.push(server);
+        }
+    }
+    (servers, shadowed)
 }
 
 /// Start `server` as a child process and initialise it.
@@ -83,7 +111,10 @@ async fn connect(server: McpServer, cwd: &Path) -> Result<Client, String> {
         .current_dir(cwd)
         // Also when Axon exits without stopping the session first.
         .kill_on_drop(true);
-    let transport = TokioChildProcess::new(command)
+    // Its stderr would draw over the TUI, so it's dropped.
+    let (transport, _) = TokioChildProcess::builder(command)
+        .stderr(Stdio::null())
+        .spawn()
         .map_err(|e| format!("{}: {e}", server.command.display()))?;
     ().serve(transport).await.map_err(|e| e.to_string())
 }
@@ -97,13 +128,11 @@ async fn list(client: Client) -> Listed {
     }
 }
 
-/// Offer the tools of each server `(name, listed)`, in order; see `start`.
-/// With no servers, `allow` isn't checked: a profile's allow list is
-/// meant for the sessions that get servers.
-fn offer(servers: Vec<(String, Listed)>, taken: Vec<String>, allow: Vec<String>) -> Started {
+/// Offer the tools of each server, in order; see `start`. A server's
+/// allow entry is checked against the tools that server lists.
+fn offer(outcomes: Vec<Outcome>, taken: Vec<String>) -> Started {
     let mut started = Started::default();
-    let check_allow = !servers.is_empty();
-    for (name, listed) in servers {
+    for (name, allow, listed) in outcomes {
         let (client, tools) = match listed {
             Ok(listed) => listed,
             Err(e) => {
@@ -111,6 +140,13 @@ fn offer(servers: Vec<(String, Listed)>, taken: Vec<String>, allow: Vec<String>)
                 continue;
             }
         };
+        for entry in &allow {
+            if !tools.iter().any(|tool| tool.name == entry.as_str()) {
+                started.errors.push(format!(
+                    "MCP server {name}: allow names {entry}, but the server has no tool by that name"
+                ));
+            }
+        }
         let index = started.mcp.servers.len();
         for tool in tools {
             let tool_name = tool.name.to_string();
@@ -125,18 +161,13 @@ fn offer(servers: Vec<(String, Listed)>, taken: Vec<String>, allow: Vec<String>)
                 tool.description.as_deref().unwrap_or_default(),
                 Value::Object((*tool.input_schema).clone()),
             ));
+            if allow.contains(&tool_name) {
+                started.mcp.allow.insert(tool_name.clone());
+            }
             started.mcp.tools.insert(tool_name, index);
         }
         started.mcp.servers.push(client);
     }
-    for name in allow.iter().filter(|_| check_allow) {
-        if !started.mcp.tools.contains_key(name) {
-            started
-                .errors
-                .push(format!("allow names {name}, but no MCP tool has that name"));
-        }
-    }
-    started.mcp.allow = allow;
     started
 }
 
@@ -148,7 +179,7 @@ impl Mcp {
 
     /// Whether the tool `name` runs without asking.
     pub(crate) fn allows(&self, name: &str) -> bool {
-        self.allow.iter().any(|allowed| allowed == name)
+        self.allow.contains(name)
     }
 
     /// Call the tool `name` with `args`, the JSON text the model sent: its
@@ -287,25 +318,34 @@ mod tests {
         ().serve(client).await.unwrap()
     }
 
-    /// A session with the tools of `servers`, of which `allow` run without asking.
-    async fn session(
-        server: &MockServer,
-        servers: Vec<(String, Listed)>,
-        allow: &[&str],
-    ) -> SessionHandle {
+    /// A session with the tools of the servers in `outcomes`.
+    async fn session(server: &MockServer, outcomes: Vec<Outcome>) -> SessionHandle {
         let agent = agent(server, Path::new("."));
         let taken = agent
             .tools
             .iter()
             .map(|tool| tools::name(tool).to_string())
             .collect();
-        let allow = allow.iter().map(|name| name.to_string()).collect();
-        spawn_mcp(agent, async move { offer(servers, taken, allow) }).await
+        spawn_mcp(agent, async move { offer(outcomes, taken) }).await
     }
 
+    /// A session with one `Tools` server, of whose tools `allow` run
+    /// without asking.
     async fn with_tools(server: &MockServer, allow: &[&str]) -> SessionHandle {
         let listed = list(connected().await).await;
-        session(server, vec![("test".into(), listed)], allow).await
+        let allow = allow.iter().map(|name| name.to_string()).collect();
+        session(server, vec![("test".into(), allow, listed)]).await
+    }
+
+    /// A server started with `command`, named `name`, allowing `allow`.
+    fn stdio(name: &str, command: &str, allow: &[&str]) -> McpServer {
+        McpServer {
+            name: name.into(),
+            command: command.into(),
+            args: vec![],
+            env: vec![],
+            allow: allow.iter().map(|name| name.to_string()).collect(),
+        }
     }
 
     fn error(message: &str) -> Event {
@@ -488,18 +528,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_server_that_fails_to_start_is_reported_and_so_is_an_allow_entry_matching_nothing() {
+    async fn a_server_that_fails_to_start_is_reported() {
         let server = MockServer::start().await;
         respond(&server, reply(&["Hi"])).await;
         let agent = agent(&server, Path::new("."));
-        let missing = McpServer {
-            name: "gone".into(),
-            command: "/no/such/server".into(),
-            args: vec![],
-            env: vec![],
-        };
+        let missing = stdio("gone", "/no/such/server", &["get_time"]);
         let cwd = agent.cwd.clone();
-        let started = start(vec![missing], cwd, vec![], vec!["get_time".into()]);
+        let started = start(vec![missing], vec![], cwd, vec![]);
         let mut handle = spawn_mcp(agent, started).await;
 
         let events = prompt(&mut handle, "hi").await;
@@ -511,25 +546,97 @@ mod tests {
             message.starts_with("MCP server gone: /no/such/server: "),
             "{message}"
         );
-        assert_eq!(
-            events[1],
-            error("allow names get_time, but no MCP tool has that name")
-        );
+        assert_eq!(events[1], Event::TextDelta { text: "Hi".into() });
         assert_eq!(events.last(), Some(&end(StopReason::EndTurn)));
     }
 
     #[tokio::test]
-    async fn without_servers_the_allow_list_is_not_checked() {
+    async fn an_allow_entry_its_server_does_not_list_is_reported() {
         let server = MockServer::start().await;
         respond(&server, reply(&["Hi"])).await;
-        let mut handle = session(&server, vec![], &["get_time"]).await;
+        let mut handle = with_tools(&server, &["get_time", "set_time"]).await;
+
+        let events = prompt(&mut handle, "hi").await;
 
         assert_eq!(
-            prompt(&mut handle, "hi").await,
+            events[0],
+            error("MCP server test: allow names set_time, but the server has no tool by that name")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_server_allows_only_its_own_tools() {
+        // The second server lists the same tools, so they're skipped; its
+        // allow entry doesn't make the first server's get_time run unasked.
+        let started = offer(
+            vec![
+                ("first".into(), vec![], list(connected().await).await),
+                (
+                    "second".into(),
+                    vec!["get_time".into()],
+                    list(connected().await).await,
+                ),
+            ],
+            vec![],
+        );
+
+        assert!(started.mcp.runs("get_time"));
+        assert!(!started.mcp.allows("get_time"));
+    }
+
+    #[test]
+    fn a_configured_server_named_like_a_sent_one_is_left_out() {
+        let sent = vec![stdio("tools", "/bin/sent", &[])];
+        let configured = vec![
+            stdio("tools", "/bin/configured", &[]),
+            stdio("scope", "/bin/scope", &[]),
+        ];
+
+        let (servers, shadowed) = merge(sent, configured);
+
+        assert_eq!(
+            servers,
             [
-                Event::TextDelta { text: "Hi".into() },
-                end(StopReason::EndTurn)
+                stdio("tools", "/bin/sent", &[]),
+                stdio("scope", "/bin/scope", &[])
             ]
+        );
+        assert_eq!(
+            shadowed,
+            [
+                "MCP server tools: the client sent one with this name, so the configured one is left out"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_left_out_server_is_reported_first() {
+        let server = MockServer::start().await;
+        respond(&server, reply(&["Hi"])).await;
+        let agent = agent(&server, Path::new("."));
+        let cwd = agent.cwd.clone();
+        let started = start(
+            vec![stdio("gone", "/no/such/server", &[])],
+            vec![stdio("gone", "/no/such/other", &[])],
+            cwd,
+            vec![],
+        );
+        let mut handle = spawn_mcp(agent, started).await;
+
+        let events = prompt(&mut handle, "hi").await;
+
+        assert_eq!(
+            events[0],
+            error(
+                "MCP server gone: the client sent one with this name, so the configured one is left out"
+            )
+        );
+        let Event::Error { message } = &events[1] else {
+            panic!("{events:?}")
+        };
+        assert!(
+            message.starts_with("MCP server gone: /no/such/server: "),
+            "{message}"
         );
     }
 
