@@ -41,7 +41,7 @@ pub struct AgentConfig {
     pub system_prompt: Option<String>,
     /// The built-in tools offered to the model, by name; None offers all.
     pub tools: Option<Vec<String>>,
-    /// MCP servers every session starts, next to the ones a client sends.
+    /// MCP servers every session connects to, next to the ones a client sends.
     pub mcp_servers: Vec<McpServer>,
 }
 
@@ -260,9 +260,11 @@ mod tests {
         let agent = AgentConfig {
             mcp_servers: vec![McpServer {
                 name: "gone".into(),
-                command: "/no/such/server".into(),
-                args: vec![],
-                env: vec![],
+                transport: axon_protocol::McpTransport::Stdio {
+                    command: "/no/such/server".into(),
+                    args: vec![],
+                    env: vec![],
+                },
                 allow: vec![],
             }],
             ..AgentConfig::default()

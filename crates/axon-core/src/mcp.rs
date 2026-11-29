@@ -1,18 +1,24 @@
-//! MCP servers a session starts: their tools are offered next to the
+//! MCP servers a session connects to: their tools are offered next to the
 //! built-in ones and run on the server that offered them.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_openai::types::chat::ChatCompletionTools;
-use axon_protocol::McpServer;
+use axon_protocol::{McpServer, McpTransport};
 use futures::future::join_all;
+use reqwest::header::{HeaderName, HeaderValue};
 use rmcp::ServiceExt;
 use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, Tool};
-use rmcp::service::{RoleClient, RunningService};
-use rmcp::transport::TokioChildProcess;
+use rmcp::service::{ClientInitializeError, RoleClient, RunningService};
+use rmcp::transport::common::client_side_sse::ExponentialBackoff;
+use rmcp::transport::streamable_http_client::{
+    StreamableHttpClientTransportConfig, StreamableHttpError,
+};
+use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
 use serde_json::Value;
 
 use crate::tools;
@@ -23,14 +29,25 @@ const START_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long one tool call may take.
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// How many times an HTTP server's event stream reconnects before giving up.
+const RECONNECTS: usize = 5;
+
+/// The longest a server's start error is shown; an HTTP server that
+/// isn't an MCP endpoint can answer with a whole web page.
+const MAX_ERROR_CHARS: usize = 200;
+
+/// Headers the HTTP transport sets itself; rmcp refuses them as custom
+/// headers, so they're caught before connecting.
+const RESERVED_HEADERS: [&str; 3] = ["accept", "mcp-session-id", "last-event-id"];
+
 /// A connected server.
 pub(crate) type Client = RunningService<RoleClient, ()>;
 
-/// A started server with the tools it lists, or why it couldn't start.
+/// A connected server with the tools it lists, or why it couldn't connect.
 type Listed = Result<(Client, Vec<Tool>), String>;
 
 /// The MCP tools a session offers and the servers that run them.
-/// Dropping it stops the servers.
+/// Dropping it disconnects from the servers and stops the stdio ones.
 #[derive(Default)]
 pub(crate) struct Mcp {
     servers: Vec<Client>,
@@ -50,14 +67,14 @@ pub(crate) struct Started {
     pub(crate) errors: Vec<String>,
 }
 
-/// A started server's name and allow list, with the tools it lists or
-/// why it couldn't start.
+/// A server's name and allow list, with the tools it lists or why it
+/// couldn't connect.
 type Outcome = (String, Vec<String>, Listed);
 
-/// Start the servers a client `sent` and the `configured` ones in `cwd`,
-/// and offer their tools, except those named like a tool in `taken` (the
-/// tools already offered). A configured server named like a sent one is
-/// left out, saying so.
+/// Connect to the servers a client `sent` and the `configured` ones, stdio
+/// ones started in `cwd`, and offer their tools, except those named like a
+/// tool in `taken` (the tools already offered). A configured server named
+/// like a sent one is left out, saying so.
 pub(crate) async fn start(
     sent: Vec<McpServer>,
     configured: Vec<McpServer>,
@@ -102,21 +119,86 @@ fn merge(sent: Vec<McpServer>, configured: Vec<McpServer>) -> (Vec<McpServer>, V
     (servers, shadowed)
 }
 
-/// Start `server` as a child process and initialise it.
+/// Connect to `server` and initialise it; a stdio one is started in `cwd`.
 async fn connect(server: McpServer, cwd: &Path) -> Result<Client, String> {
-    let mut command = tokio::process::Command::new(&server.command);
-    command
-        .args(&server.args)
-        .envs(server.env)
-        .current_dir(cwd)
-        // Also when Axon exits without stopping the session first.
-        .kill_on_drop(true);
-    // Its stderr would draw over the TUI, so it's dropped.
-    let (transport, _) = TokioChildProcess::builder(command)
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("{}: {e}", server.command.display()))?;
-    ().serve(transport).await.map_err(|e| e.to_string())
+    match server.transport {
+        McpTransport::Stdio { command, args, env } => {
+            let mut child = tokio::process::Command::new(&command);
+            child
+                .args(args)
+                .envs(env)
+                .current_dir(cwd)
+                // Also when Axon exits without stopping the session first.
+                .kill_on_drop(true);
+            // Its stderr would draw over the TUI, so it's dropped.
+            let (transport, _) = TokioChildProcess::builder(child)
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("{}: {e}", command.display()))?;
+            ().serve(transport).await.map_err(|e| e.to_string())
+        }
+        McpTransport::Http { url, headers } => {
+            let mut config = StreamableHttpClientTransportConfig::with_uri(url.as_str())
+                .custom_headers(http_headers(headers)?);
+            config.retry_config = Arc::new(reconnects());
+            let transport = StreamableHttpClientTransport::from_config(config);
+            ().serve(transport).await.map_err(|e| http_error(&e))
+        }
+    }
+}
+
+/// `headers` as HTTP headers, refusing those the transport sets itself.
+fn http_headers(
+    headers: Vec<(String, String)>,
+) -> Result<HashMap<HeaderName, HeaderValue>, String> {
+    headers
+        .into_iter()
+        .map(|(name, value)| {
+            let parsed_name = HeaderName::try_from(name.as_str())
+                .map_err(|_| format!("header {name}: not a valid header name"))?;
+            if RESERVED_HEADERS.contains(&parsed_name.as_str()) {
+                return Err(format!(
+                    "header {name}: set by Axon, so it can't be configured"
+                ));
+            }
+            let parsed_value = HeaderValue::try_from(value)
+                .map_err(|_| format!("header {name}: not a valid header value"))?;
+            Ok((parsed_name, parsed_value))
+        })
+        .collect()
+}
+
+/// How an HTTP server's event stream reconnects after it drops: a few
+/// times, a minute apart at most, then the server is left disconnected.
+fn reconnects() -> ExponentialBackoff {
+    let mut backoff = ExponentialBackoff::default();
+    backoff.max_times = Some(RECONNECTS);
+    backoff.max_delay = Some(Duration::from_secs(60));
+    backoff
+}
+
+/// Why connecting over HTTP failed, in short: the innermost cause (e.g.
+/// "Connection refused"), on one line and cut to `MAX_ERROR_CHARS`.
+fn http_error(error: &ClientInitializeError) -> String {
+    let mut cause: &dyn std::error::Error = error;
+    if let ClientInitializeError::TransportError { error, .. } = error {
+        cause = &*error.error;
+        // rmcp doesn't give reqwest's error as the source, so it's taken out.
+        if let Some(StreamableHttpError::Client(client)) =
+            cause.downcast_ref::<StreamableHttpError<reqwest::Error>>()
+        {
+            cause = client;
+        }
+        while let Some(source) = cause.source() {
+            cause = source;
+        }
+    }
+    let text = cause.to_string();
+    let line = text.lines().next().unwrap_or_default();
+    match line.char_indices().nth(MAX_ERROR_CHARS) {
+        Some((at, _)) => format!("{}…", &line[..at]),
+        None => line.to_string(),
+    }
 }
 
 /// `client` with the tools its server lists.
@@ -341,9 +423,11 @@ mod tests {
     fn stdio(name: &str, command: &str, allow: &[&str]) -> McpServer {
         McpServer {
             name: name.into(),
-            command: command.into(),
-            args: vec![],
-            env: vec![],
+            transport: McpTransport::Stdio {
+                command: command.into(),
+                args: vec![],
+                env: vec![],
+            },
             allow: allow.iter().map(|name| name.to_string()).collect(),
         }
     }
@@ -523,6 +607,131 @@ mod tests {
                     result: ToolResult::Failed("cancelled by user".into())
                 }),
                 Some(end(StopReason::Cancelled))
+            ]
+        );
+    }
+
+    /// An MCP server whose one tool, `header`, answers with the values of
+    /// the `X-Lab` and `Authorization` headers its request came with.
+    #[derive(Clone)]
+    struct Headers;
+
+    impl ServerHandler for Headers {
+        fn get_info(&self) -> ServerConfig {
+            ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        }
+
+        async fn list_tools(
+            &self,
+            _: Option<PaginatedRequestParams>,
+            _: RequestContext<RoleServer>,
+        ) -> Result<ListToolsResult, ErrorData> {
+            let none = json!({"type": "object", "properties": {}});
+            Ok(ListToolsResult::with_all_items(vec![tool("header", none)]))
+        }
+
+        async fn call_tool(
+            &self,
+            _: CallToolRequestParams,
+            context: RequestContext<RoleServer>,
+        ) -> Result<CallToolResponse, ErrorData> {
+            let parts = context.extensions.get::<http::request::Parts>().unwrap();
+            let value = |name| match parts.headers.get(name) {
+                Some(value) => value.to_str().unwrap().to_string(),
+                None => "none".into(),
+            };
+            let text = format!("{}; {}", value("x-lab"), value("authorization"));
+            Ok(CallToolResult::success(vec![ContentBlock::text(text)]).into())
+        }
+    }
+
+    /// The URL of a `Headers` server serving streamable HTTP in this process.
+    async fn http_server() -> String {
+        use rmcp::transport::streamable_http_server::{
+            StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+        };
+        let service: StreamableHttpService<Headers, LocalSessionManager> =
+            StreamableHttpService::new(
+                || Ok(Headers),
+                Default::default(),
+                StreamableHttpServerConfig::default(),
+            );
+        let router = axum::Router::new().nest_service("/mcp", service);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        format!("http://{addr}/mcp")
+    }
+
+    fn http(name: &str, url: &str, headers: &[(&str, &str)]) -> McpServer {
+        McpServer {
+            name: name.into(),
+            transport: McpTransport::Http {
+                url: url.into(),
+                headers: headers
+                    .iter()
+                    .map(|(name, value)| (name.to_string(), value.to_string()))
+                    .collect(),
+            },
+            allow: vec!["header".into()],
+        }
+    }
+
+    #[tokio::test]
+    async fn an_http_servers_tools_are_offered_and_called_with_its_headers() {
+        let url = http_server().await;
+        let headers = [("X-Lab", "bench-2"), ("Authorization", "Bearer t0k")];
+        let server = http("lab", &url, &headers);
+
+        let started = start(vec![], vec![server], ".".into(), vec![]).await;
+
+        assert_eq!(started.errors, Vec::<String>::new());
+        assert_eq!(started.schemas.len(), 1);
+        assert!(started.mcp.allows("header"));
+        assert_eq!(
+            started.mcp.call("header", "").await.unwrap(),
+            "bench-2; Bearer t0k"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_http_server_that_cant_be_reached_is_reported_in_short() {
+        let closed = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}/mcp", listener.local_addr().unwrap())
+        };
+
+        let started = start(vec![http("down", &closed, &[])], vec![], ".".into(), vec![]).await;
+
+        // The OS error number differs between systems.
+        let [error] = &started.errors[..] else {
+            panic!("{:?}", started.errors)
+        };
+        assert!(
+            error.starts_with("MCP server down: Connection refused (os error "),
+            "{error}"
+        );
+        assert!(started.schemas.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_bad_or_reserved_header_is_reported_before_connecting() {
+        let server =
+            |header: (&'static str, &'static str)| http("bad", "http://127.0.0.1:1/mcp", &[header]);
+        let servers = vec![
+            server(("X Lab", "1")),
+            server(("X-Lab", "a\nb")),
+            server(("Accept", "text/html")),
+        ];
+
+        let started = start(servers, vec![], ".".into(), vec![]).await;
+
+        assert_eq!(
+            started.errors,
+            [
+                "MCP server bad: header X Lab: not a valid header name",
+                "MCP server bad: header X-Lab: not a valid header value",
+                "MCP server bad: header Accept: set by Axon, so it can't be configured",
             ]
         );
     }
