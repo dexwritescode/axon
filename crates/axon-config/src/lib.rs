@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use axon_core::{AgentConfig, Backend, ModelConfig, RequestPause};
-use axon_protocol::McpServer;
+use axon_protocol::{McpServer, McpTransport};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 
@@ -137,16 +137,20 @@ struct Profile {
     mcp_servers: BTreeMap<String, ServerEntry>,
 }
 
-/// An `[mcp_servers.<name>]` entry: a stdio server, as in Claude Code's
-/// `mcpServers`, plus the tools that run without asking.
+/// An `[mcp_servers.<name>]` entry, as in Claude Code's `mcpServers`: a
+/// stdio server (`command`, `args`, `env`) or, with `type = "http"`, a
+/// streamable HTTP one (`url`, `headers`); plus the tools that run without
+/// asking. Which fields go with which type is checked in `server`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ServerEntry {
-    command: String,
-    #[serde(default)]
-    args: Vec<String>,
-    #[serde(default)]
-    env: BTreeMap<String, String>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    command: Option<String>,
+    args: Option<Vec<String>>,
+    env: Option<BTreeMap<String, String>>,
+    url: Option<String>,
+    headers: Option<BTreeMap<String, String>>,
     #[serde(default)]
     allow: Vec<String>,
 }
@@ -202,23 +206,55 @@ fn server(
     lookup: &impl Fn(&str) -> Option<String>,
 ) -> Result<McpServer, String> {
     let fill = |text: &str| expand(text, lookup);
-    let command = fill(&entry.command)?;
-    if command.is_empty() {
-        return Err("command is empty".into());
-    }
-    Ok(McpServer {
-        name: name.into(),
-        command: command.into(),
-        args: entry
-            .args
-            .iter()
-            .map(|arg| fill(arg))
-            .collect::<Result<_, _>>()?,
-        env: entry
-            .env
+    let fill_map = |map: Option<BTreeMap<String, String>>| {
+        map.unwrap_or_default()
             .iter()
             .map(|(key, value)| Ok((key.clone(), fill(value)?)))
-            .collect::<Result<_, String>>()?,
+            .collect::<Result<Vec<_>, String>>()
+    };
+    let only = |field: &str, present: bool, kind: &str| {
+        if present {
+            return Err(format!("{field} is only for type = \"{kind}\""));
+        }
+        Ok(())
+    };
+    let transport = match entry.kind.as_deref().unwrap_or("stdio") {
+        "stdio" => {
+            only("url", entry.url.is_some(), "http")?;
+            only("headers", entry.headers.is_some(), "http")?;
+            let command = fill(&entry.command.ok_or("command is missing")?)?;
+            if command.is_empty() {
+                return Err("command is empty".into());
+            }
+            McpTransport::Stdio {
+                command: command.into(),
+                args: entry
+                    .args
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|arg| fill(arg))
+                    .collect::<Result<_, _>>()?,
+                env: fill_map(entry.env)?,
+            }
+        }
+        "http" => {
+            only("command", entry.command.is_some(), "stdio")?;
+            only("args", entry.args.is_some(), "stdio")?;
+            only("env", entry.env.is_some(), "stdio")?;
+            let url = fill(&entry.url.ok_or("url is missing")?)?;
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                return Err(format!("url must start with http:// or https://: {url}"));
+            }
+            McpTransport::Http {
+                url,
+                headers: fill_map(entry.headers)?,
+            }
+        }
+        other => return Err(format!("unknown type {other}; the types are stdio, http")),
+    };
+    Ok(McpServer {
+        name: name.into(),
+        transport,
         allow: entry.allow,
     })
 }
@@ -440,21 +476,25 @@ command = "/bin/buddy-tools"
             [
                 McpServer {
                     name: "buddy-tools".into(),
-                    command: "/bin/buddy-tools".into(),
-                    args: vec![],
-                    env: vec![],
+                    transport: McpTransport::Stdio {
+                        command: "/bin/buddy-tools".into(),
+                        args: vec![],
+                        env: vec![],
+                    },
                     allow: vec![],
                 },
                 McpServer {
                     name: "unreal-mcp".into(),
-                    command: "uv".into(),
-                    args: vec![
-                        "--directory".into(),
-                        "/path/to/unreal-mcp".into(),
-                        "run".into(),
-                        "unreal_mcp_server.py".into()
-                    ],
-                    env: vec![("LOG".into(), "info".into()), ("TZ".into(), "UTC".into())],
+                    transport: McpTransport::Stdio {
+                        command: "uv".into(),
+                        args: vec![
+                            "--directory".into(),
+                            "/path/to/unreal-mcp".into(),
+                            "run".into(),
+                            "unreal_mcp_server.py".into()
+                        ],
+                        env: vec![("LOG".into(), "info".into()), ("TZ".into(), "UTC".into())],
+                    },
                     allow: vec!["get_actors".into()],
                 },
             ]
@@ -478,12 +518,81 @@ env = { TOKEN = "Bearer ${TOKEN}" }
 
         let server = profile(text, vars).unwrap().mcp_servers.remove(0);
 
-        assert_eq!(server.command, PathBuf::from("/home/u/bin/uv"));
         assert_eq!(
-            server.args,
-            ["--directory", "/src/buddy", "run", "x-prod.py", "$5"]
+            server.transport,
+            McpTransport::Stdio {
+                command: "/home/u/bin/uv".into(),
+                args: ["--directory", "/src/buddy", "run", "x-prod.py", "$5"]
+                    .map(String::from)
+                    .into(),
+                env: vec![("TOKEN".into(), "Bearer t0k".into())],
+            }
         );
-        assert_eq!(server.env, [("TOKEN".into(), "Bearer t0k".into())]);
+    }
+
+    #[test]
+    fn an_http_server_has_a_url_and_headers_with_vars_filled_in() {
+        let text = r#"
+[mcp_servers.scope]
+type = "http"
+url = "https://${HOST}/mcp"
+headers = { Authorization = "Bearer ${SCOPE_TOKEN}", X-Lab = "1" }
+allow = ["measure"]
+"#;
+        let vars = |name: &str| match name {
+            "HOST" => Some("lab.local".into()),
+            "SCOPE_TOKEN" => Some("t0k".into()),
+            _ => None,
+        };
+
+        assert_eq!(
+            profile(text, vars).unwrap().mcp_servers,
+            [McpServer {
+                name: "scope".into(),
+                transport: McpTransport::Http {
+                    url: "https://lab.local/mcp".into(),
+                    headers: vec![
+                        ("Authorization".into(), "Bearer t0k".into()),
+                        ("X-Lab".into(), "1".into())
+                    ],
+                },
+                allow: vec!["measure".into()],
+            }]
+        );
+    }
+
+    #[test]
+    fn each_type_has_its_own_fields() {
+        let error = |text: &str| profile(text, no_vars).unwrap_err();
+
+        assert_eq!(
+            error("[mcp_servers.x]\nurl = 'http://x'"),
+            "mcp_servers.x: url is only for type = \"http\""
+        );
+        assert_eq!(
+            error("[mcp_servers.x]\ncommand = 'x'\nheaders = {}"),
+            "mcp_servers.x: headers is only for type = \"http\""
+        );
+        for field in ["command = 'x'", "args = []", "env = {}"] {
+            let text = format!("[mcp_servers.x]\ntype = 'http'\nurl = 'http://x'\n{field}");
+            let name = field.split(' ').next().unwrap();
+            assert_eq!(
+                error(&text),
+                format!("mcp_servers.x: {name} is only for type = \"stdio\"")
+            );
+        }
+        assert_eq!(
+            error("[mcp_servers.x]\ntype = 'http'"),
+            "mcp_servers.x: url is missing"
+        );
+        assert_eq!(
+            error("[mcp_servers.x]\ntype = 'http'\nurl = 'lab.local/mcp'"),
+            "mcp_servers.x: url must start with http:// or https://: lab.local/mcp"
+        );
+        assert_eq!(
+            error("[mcp_servers.x]\ntype = 'sse'\nurl = 'http://x'"),
+            "mcp_servers.x: unknown type sse; the types are stdio, http"
+        );
     }
 
     #[test]
@@ -513,7 +622,7 @@ env = { TOKEN = "Bearer ${TOKEN}" }
         assert_eq!(empty, "mcp_servers.x: command is empty");
 
         let missing = profile("[mcp_servers.x]\nargs = []", no_vars).unwrap_err();
-        assert!(missing.contains("missing field `command`"), "{missing}");
+        assert_eq!(missing, "mcp_servers.x: command is missing");
 
         let typo = profile("[mcp_servers.x]\ncommand = 'x'\nalow = []", no_vars).unwrap_err();
         assert!(typo.contains("alow"), "{typo}");

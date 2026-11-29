@@ -140,18 +140,32 @@ pub enum Resume {
     Id(String),
 }
 
-/// An MCP server a session starts as a child process and talks to over
-/// its stdin and stdout; its tools are offered to the model.
+/// An MCP server a session connects to; its tools are offered to the model.
 #[derive(Debug, Clone, PartialEq)]
 pub struct McpServer {
     /// Names the server in messages.
     pub name: String,
-    pub command: PathBuf,
-    pub args: Vec<String>,
-    /// Set on top of Axon's own environment.
-    pub env: Vec<(String, String)>,
+    pub transport: McpTransport,
     /// Its tools that run without asking; every other tool asks first.
     pub allow: Vec<String>,
+}
+
+/// How a session talks to an MCP server.
+#[derive(Debug, Clone, PartialEq)]
+pub enum McpTransport {
+    /// A child process, over its stdin and stdout.
+    Stdio {
+        command: PathBuf,
+        args: Vec<String>,
+        /// Set on top of Axon's own environment.
+        env: Vec<(String, String)>,
+    },
+    /// MCP's streamable HTTP, at `url`.
+    Http {
+        url: String,
+        /// Sent with every request.
+        headers: Vec<(String, String)>,
+    },
 }
 
 /// What a frontend holds: a session's command sender and event receiver.

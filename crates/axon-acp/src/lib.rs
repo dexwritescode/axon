@@ -8,15 +8,16 @@ use std::sync::{Arc, Mutex};
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::schema::v1::{
     AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, Diff, InitializeRequest,
-    InitializeResponse, McpServer as AcpMcpServer, NewSessionRequest, NewSessionResponse,
-    PermissionOption, PermissionOptionKind, PromptRequest, PromptResponse,
+    InitializeResponse, McpCapabilities, McpServer as AcpMcpServer, NewSessionRequest,
+    NewSessionResponse, PermissionOption, PermissionOptionKind, PromptRequest, PromptResponse,
     RequestPermissionOutcome, RequestPermissionRequest, SessionNotification, SessionUpdate,
     StopReason as AcpStop, ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate,
     ToolCallUpdateFields, ToolKind,
 };
 use agent_client_protocol::{Agent, Client, ConnectTo, ConnectionTo, Error, Stdio};
 use axon_protocol::{
-    Change, Command, Event, Exit, McpServer, Resume, SessionFactory, StopReason, ToolResult,
+    Change, Command, Event, Exit, McpServer, McpTransport, Resume, SessionFactory, StopReason,
+    ToolResult,
 };
 use tokio::sync::mpsc;
 
@@ -61,15 +62,15 @@ async fn serve_on(
             async |initialize: InitializeRequest, responder, _connection| {
                 // The client's version if we speak it, else our latest.
                 let version = initialize.protocol_version.min(ProtocolVersion::LATEST);
-                responder.respond(
-                    InitializeResponse::new(version).agent_capabilities(AgentCapabilities::new()),
-                )
+                responder.respond(InitializeResponse::new(version).agent_capabilities(
+                    AgentCapabilities::new().mcp_capabilities(McpCapabilities::new().http(true)),
+                ))
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
             async move |request: NewSessionRequest, responder, _connection| {
-                let servers = stdio_servers(request.mcp_servers);
+                let servers = session_servers(request.mcp_servers);
                 match factory.new_session(request.cwd.clone(), Resume::New, servers) {
                     Ok(handle) => {
                         let id = handle.id.clone();
@@ -258,28 +259,47 @@ impl Prompt<'_> {
     }
 }
 
-/// The stdio servers among `servers`; the others are left out, saying so
-/// on stderr.
-fn stdio_servers(servers: Vec<AcpMcpServer>) -> Vec<McpServer> {
+/// The stdio and HTTP servers among `servers`; SSE ones are left out,
+/// saying so on stderr.
+fn session_servers(servers: Vec<AcpMcpServer>) -> Vec<McpServer> {
     servers
         .into_iter()
-        .filter_map(|server| match server {
-            AcpMcpServer::Stdio(server) => Some(McpServer {
-                name: server.name,
-                command: server.command,
-                args: server.args,
-                env: server
-                    .env
-                    .into_iter()
-                    .map(|variable| (variable.name, variable.value))
-                    .collect(),
-                // ACP has no way to send one, so every tool asks.
+        .filter_map(|server| {
+            let (name, transport) = match server {
+                AcpMcpServer::Stdio(server) => (
+                    server.name,
+                    McpTransport::Stdio {
+                        command: server.command,
+                        args: server.args,
+                        env: server
+                            .env
+                            .into_iter()
+                            .map(|variable| (variable.name, variable.value))
+                            .collect(),
+                    },
+                ),
+                AcpMcpServer::Http(server) => (
+                    server.name,
+                    McpTransport::Http {
+                        url: server.url,
+                        headers: server
+                            .headers
+                            .into_iter()
+                            .map(|header| (header.name, header.value))
+                            .collect(),
+                    },
+                ),
+                _ => {
+                    eprintln!("axon: SSE MCP servers aren't supported; ignoring one");
+                    return None;
+                }
+            };
+            // ACP has no way to send an allow list, so every tool asks.
+            Some(McpServer {
+                name,
+                transport,
                 allow: vec![],
-            }),
-            _ => {
-                eprintln!("axon: only stdio MCP servers are supported; ignoring one");
-                None
-            }
+            })
         })
         .collect()
 }
@@ -373,8 +393,8 @@ mod tests {
     use agent_client_protocol::Channel;
     use agent_client_protocol::schema::ProtocolVersion;
     use agent_client_protocol::schema::v1::{
-        EnvVariable, McpServerHttp, McpServerStdio, RequestPermissionResponse,
-        SelectedPermissionOutcome, TextContent,
+        EnvVariable, HttpHeader, McpServerHttp, McpServerSse, McpServerStdio,
+        RequestPermissionResponse, SelectedPermissionOutcome, TextContent,
     };
     use axon_protocol::{SessionError, SessionHandle};
     use std::path::PathBuf;
@@ -587,7 +607,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stdio_mcp_servers_reach_the_new_session_and_others_are_left_out() {
+    async fn stdio_and_http_mcp_servers_reach_the_new_session_and_sse_is_left_out() {
         let test = start(Answer::Allow).await;
         assert_eq!(test.core.mcp_servers, []);
         let servers = vec![
@@ -596,7 +616,11 @@ mod tests {
                     .args(vec!["--quiet".into()])
                     .env(vec![EnvVariable::new("TZ", "UTC")]),
             ),
-            AcpMcpServer::Http(McpServerHttp::new("web", "http://localhost:1")),
+            AcpMcpServer::Http(
+                McpServerHttp::new("web", "http://localhost:1/mcp")
+                    .headers(vec![HttpHeader::new("Authorization", "Bearer t")]),
+            ),
+            AcpMcpServer::Sse(McpServerSse::new("old", "http://localhost:2/sse")),
         ];
 
         test.connection
@@ -608,13 +632,25 @@ mod tests {
         let core = test.stub.cores.lock().unwrap().pop().unwrap();
         assert_eq!(
             core.mcp_servers,
-            [McpServer {
-                name: "buddy".into(),
-                command: "/bin/buddy-tools".into(),
-                args: vec!["--quiet".into()],
-                env: vec![("TZ".into(), "UTC".into())],
-                allow: vec![],
-            }]
+            [
+                McpServer {
+                    name: "buddy".into(),
+                    transport: McpTransport::Stdio {
+                        command: "/bin/buddy-tools".into(),
+                        args: vec!["--quiet".into()],
+                        env: vec![("TZ".into(), "UTC".into())],
+                    },
+                    allow: vec![],
+                },
+                McpServer {
+                    name: "web".into(),
+                    transport: McpTransport::Http {
+                        url: "http://localhost:1/mcp".into(),
+                        headers: vec![("Authorization".into(), "Bearer t".into())],
+                    },
+                    allow: vec![],
+                },
+            ]
         );
     }
 
@@ -668,6 +704,8 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(response.protocol_version, ProtocolVersion::from(offered));
+            // Editors send HTTP servers only to an agent that says it takes them.
+            assert!(response.agent_capabilities.mcp_capabilities.http);
         }
     }
 
