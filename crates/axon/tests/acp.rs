@@ -51,13 +51,16 @@ async fn a_prompt_runs_a_turn_with_a_tool_call_through_the_binary() {
     let work = tempfile::tempdir().unwrap();
     std::fs::write(work.path().join("notes.txt"), "milk\n").unwrap();
     let sessions = tempfile::tempdir().unwrap();
+    // So the MCP servers in the real ~/.axon aren't started.
+    let home = tempfile::tempdir().unwrap();
     let agent = AcpAgent::new(
         AcpAgentConfig::new(env!("CARGO_BIN_EXE_axon"))
             .arg("acp")
             .env("AXON_BACKEND", "openai")
             .env("OPENAI_BASE_URL", format!("{}/v1", server.uri()))
             .env("AXON_MODEL", "m")
-            .env("AXON_SESSIONS_DIR", sessions.path().to_str().unwrap()),
+            .env("AXON_SESSIONS_DIR", sessions.path().to_str().unwrap())
+            .env("HOME", home.path().to_str().unwrap()),
     );
     let (update_tx, mut updates) = mpsc::unbounded_channel();
     let cwd = work.path().canonicalize().unwrap();
@@ -125,4 +128,49 @@ async fn a_prompt_runs_a_turn_with_a_tool_call_through_the_binary() {
     );
     assert!(seen[1].contains("milk"), "{}", seen[1]);
     assert_eq!(seen[2], "message Buy milk.");
+}
+
+#[tokio::test]
+async fn a_broken_mcp_file_fails_new_session_with_a_message_naming_it() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir(home.path().join(".axon")).unwrap();
+    std::fs::write(
+        home.path().join(".axon/mcp.toml"),
+        "[mcp_servers.x]\nargs = []\n",
+    )
+    .unwrap();
+    let sessions = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let agent = AcpAgent::new(
+        AcpAgentConfig::new(env!("CARGO_BIN_EXE_axon"))
+            .arg("acp")
+            .env("AXON_BACKEND", "openai")
+            .env("OPENAI_BASE_URL", "http://127.0.0.1:1/v1")
+            .env("AXON_SESSIONS_DIR", sessions.path().to_str().unwrap())
+            .env("HOME", home.path().to_str().unwrap()),
+    );
+    let cwd = work.path().canonicalize().unwrap();
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(30),
+        Client.builder().connect_with(agent, async |connection| {
+            connection
+                .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            connection
+                .send_request(NewSessionRequest::new(cwd))
+                .block_task()
+                .await
+                .map(|_| ())
+        }),
+    )
+    .await
+    .expect("timed out");
+
+    let error = format!("{:?}", result.unwrap_err());
+    assert!(
+        error.contains("mcp.toml: mcp_servers.x: command is missing"),
+        "{error}"
+    );
 }

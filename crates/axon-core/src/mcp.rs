@@ -21,7 +21,7 @@ use rmcp::transport::streamable_http_client::{
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
 use serde_json::Value;
 
-use crate::tools;
+use crate::{Scope, tools};
 
 /// How long a server gets to start, and then to list its tools.
 const START_TIMEOUT: Duration = Duration::from_secs(30);
@@ -73,11 +73,11 @@ type Outcome = (String, Vec<String>, Listed);
 
 /// Connect to the servers a client `sent` and the `configured` ones, stdio
 /// ones started in `cwd`, and offer their tools, except those named like a
-/// tool in `taken` (the tools already offered). A configured server named
-/// like a sent one is left out, saying so.
+/// tool in `taken` (the tools already offered). Of the servers with the
+/// same name only the narrowest is used, saying so.
 pub(crate) async fn start(
     sent: Vec<McpServer>,
-    configured: Vec<McpServer>,
+    configured: Vec<(Scope, McpServer)>,
     cwd: PathBuf,
     taken: Vec<String>,
 ) -> Started {
@@ -101,22 +101,37 @@ pub(crate) async fn start(
     started
 }
 
-/// The `sent` servers, then the `configured` ones whose names aren't
-/// taken by a sent one; and a message for each configured one left out.
-fn merge(sent: Vec<McpServer>, configured: Vec<McpServer>) -> (Vec<McpServer>, Vec<String>) {
-    let mut servers = sent;
+/// The `sent` servers, then the `configured` ones, narrowest scope first,
+/// whose names aren't taken by one before them; and a message for each one
+/// left out.
+fn merge(
+    sent: Vec<McpServer>,
+    mut configured: Vec<(Scope, McpServer)>,
+) -> (Vec<McpServer>, Vec<String>) {
+    configured.sort_by_key(|(scope, _)| *scope);
+    let mut used: Vec<(Option<Scope>, McpServer)> =
+        sent.into_iter().map(|server| (None, server)).collect();
     let mut shadowed = Vec::new();
-    for server in configured {
-        if servers.iter().any(|sent| sent.name == server.name) {
-            shadowed.push(format!(
-                "MCP server {}: the client sent one with this name, so the configured one is left out",
-                server.name
-            ));
-        } else {
-            servers.push(server);
+    for (scope, server) in configured {
+        match used.iter().find(|(_, used)| used.name == server.name) {
+            Some((None, _)) => shadowed.push(format!(
+                "MCP server {}: the client sent one with this name, so the {} one is left out",
+                server.name,
+                scope.name()
+            )),
+            Some((Some(winner), _)) => shadowed.push(format!(
+                "MCP server {}: the {} one is used, so the {} one is left out",
+                server.name,
+                winner.name(),
+                scope.name()
+            )),
+            None => used.push((Some(scope), server)),
         }
     }
-    (servers, shadowed)
+    (
+        used.into_iter().map(|(_, server)| server).collect(),
+        shadowed,
+    )
 }
 
 /// Connect to `server` and initialise it; a stdio one is started in `cwd`.
@@ -683,7 +698,7 @@ mod tests {
         let headers = [("X-Lab", "bench-2"), ("Authorization", "Bearer t0k")];
         let server = http("lab", &url, &headers);
 
-        let started = start(vec![], vec![server], ".".into(), vec![]).await;
+        let started = start(vec![], vec![(Scope::Profile, server)], ".".into(), vec![]).await;
 
         assert_eq!(started.errors, Vec::<String>::new());
         assert_eq!(started.schemas.len(), 1);
@@ -794,11 +809,14 @@ mod tests {
     }
 
     #[test]
-    fn a_configured_server_named_like_a_sent_one_is_left_out() {
+    fn of_servers_with_the_same_name_the_sent_one_then_the_narrowest_scope_is_used() {
         let sent = vec![stdio("tools", "/bin/sent", &[])];
         let configured = vec![
-            stdio("tools", "/bin/configured", &[]),
-            stdio("scope", "/bin/scope", &[]),
+            (Scope::User, stdio("tools", "/bin/user", &[])),
+            (Scope::User, stdio("scope", "/bin/user-scope", &[])),
+            (Scope::Profile, stdio("lab", "/bin/profile-lab", &[])),
+            (Scope::Local, stdio("scope", "/bin/local-scope", &[])),
+            (Scope::User, stdio("lab", "/bin/user-lab", &[])),
         ];
 
         let (servers, shadowed) = merge(sent, configured);
@@ -807,13 +825,16 @@ mod tests {
             servers,
             [
                 stdio("tools", "/bin/sent", &[]),
-                stdio("scope", "/bin/scope", &[])
+                stdio("scope", "/bin/local-scope", &[]),
+                stdio("lab", "/bin/profile-lab", &[]),
             ]
         );
         assert_eq!(
             shadowed,
             [
-                "MCP server tools: the client sent one with this name, so the configured one is left out"
+                "MCP server tools: the client sent one with this name, so the user one is left out",
+                "MCP server scope: the local one is used, so the user one is left out",
+                "MCP server lab: the profile one is used, so the user one is left out",
             ]
         );
     }
@@ -826,7 +847,7 @@ mod tests {
         let cwd = agent.cwd.clone();
         let started = start(
             vec![stdio("gone", "/no/such/server", &[])],
-            vec![stdio("gone", "/no/such/other", &[])],
+            vec![(Scope::Profile, stdio("gone", "/no/such/other", &[]))],
             cwd,
             vec![],
         );
@@ -837,7 +858,7 @@ mod tests {
         assert_eq!(
             events[0],
             error(
-                "MCP server gone: the client sent one with this name, so the configured one is left out"
+                "MCP server gone: the client sent one with this name, so the profile one is left out"
             )
         );
         let Event::Error { message } = &events[1] else {
