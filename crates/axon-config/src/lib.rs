@@ -49,6 +49,7 @@ impl Config {
             paste_token_chars: paste_token_chars(&lookup)?,
             mcp: McpFiles {
                 profile: profile.mcp_servers,
+                exclude: profile.mcp_exclude_scopes,
                 dir: home.map(|home| home.join(".axon")),
                 lookup: Box::new(lookup),
             },
@@ -61,6 +62,8 @@ impl Config {
 /// The files are read for each session, so a change reaches the next one.
 pub struct McpFiles {
     profile: Vec<McpServer>,
+    /// The scopes whose files aren't read.
+    exclude: Vec<Scope>,
     /// `~/.axon`, where the user and local files are; None reads only the
     /// profile's servers.
     dir: Option<PathBuf>,
@@ -75,7 +78,10 @@ impl McpFiles {
     /// Only the profile's servers, so what runs doesn't depend on the
     /// machine's user and local servers (evals).
     pub fn only_profile(self) -> Self {
-        Self { dir: None, ..self }
+        Self {
+            exclude: EXCLUDABLE.to_vec(),
+            ..self
+        }
     }
 }
 
@@ -83,6 +89,7 @@ impl fmt::Debug for McpFiles {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("McpFiles")
             .field("profile", &self.profile)
+            .field("exclude", &self.exclude)
             .field("dir", &self.dir)
             .finish_non_exhaustive()
     }
@@ -100,13 +107,17 @@ impl McpConfig for McpFiles {
         };
         let lookup = &self.lookup;
         let user = dir.join("mcp.toml");
-        if let Some(text) = read_if_there(&user)? {
+        if !self.exclude.contains(&Scope::User)
+            && let Some(text) = read_if_there(&user)?
+        {
             let in_file = |message: String| format!("{}: {message}", user.display());
             let file: ServersFile = toml::from_str(&text).map_err(|e| in_file(e.to_string()))?;
             servers.extend(servers_of(file, "", Scope::User, lookup).map_err(in_file)?);
         }
         let local = dir.join("local.toml");
-        if let Some(text) = read_if_there(&local)? {
+        if !self.exclude.contains(&Scope::Local)
+            && let Some(text) = read_if_there(&local)?
+        {
             let in_file = |message: String| format!("{}: {message}", local.display());
             let file: LocalFile = toml::from_str(&text).map_err(|e| in_file(e.to_string()))?;
             let mut matched: Option<String> = None;
@@ -266,6 +277,8 @@ struct Profile {
     allow: Option<IgnoredAny>,
     #[serde(default)]
     mcp_servers: BTreeMap<String, ServerEntry>,
+    #[serde(default)]
+    mcp_exclude_scopes: Vec<String>,
 }
 
 /// An `[mcp_servers.<name>]` entry, as in Claude Code's `mcpServers`: a
@@ -286,11 +299,16 @@ struct ServerEntry {
     allow: Vec<String>,
 }
 
+/// The scopes a profile can leave out.
+const EXCLUDABLE: [Scope; 2] = [Scope::User, Scope::Local];
+
 /// What a profile configures.
 #[derive(Debug, Default, PartialEq)]
 struct ProfileConfig {
     agent: AgentConfig,
     mcp_servers: Vec<McpServer>,
+    /// The scopes whose servers this profile's sessions don't get.
+    mcp_exclude_scopes: Vec<Scope>,
 }
 
 /// The profile file `AXON_PROFILE` names, or the default without one.
@@ -330,12 +348,25 @@ fn profile(text: &str, lookup: impl Fn(&str) -> Option<String>) -> Result<Profil
             server(&name, entry, &lookup).map_err(|e| format!("mcp_servers.{name}: {e}"))
         })
         .collect::<Result<_, _>>()?;
+    let mcp_exclude_scopes = profile
+        .mcp_exclude_scopes
+        .iter()
+        .map(|name| {
+            EXCLUDABLE
+                .into_iter()
+                .find(|scope| scope.name() == name)
+                .ok_or_else(|| {
+                    format!("mcp_exclude_scopes: {name} can't be left out; only user and local can")
+                })
+        })
+        .collect::<Result<_, _>>()?;
     Ok(ProfileConfig {
         agent: AgentConfig {
             system_prompt: profile.system_prompt,
             tools: profile.tools,
         },
         mcp_servers,
+        mcp_exclude_scopes,
     })
 }
 
@@ -801,6 +832,22 @@ allow = ["measure"]
     }
 
     #[test]
+    fn the_profiles_excluded_scopes_reach_the_sessions_servers() {
+        let home = tempfile::tempdir().unwrap();
+        fs::create_dir(home.path().join(".axon")).unwrap();
+        // Broken, so reading it would be an error.
+        fs::write(home.path().join(".axon/mcp.toml"), "nope").unwrap();
+        let file = home.path().join("buddy.toml");
+        fs::write(&file, "mcp_exclude_scopes = ['user']").unwrap();
+        let path = file.to_str().unwrap().to_string();
+        let set = move |name: &str| (name == "AXON_PROFILE").then(|| path.clone());
+
+        let config = Config::read(set, Some(home.path().into())).unwrap();
+
+        assert_eq!(config.mcp.servers(home.path()).unwrap(), []);
+    }
+
+    #[test]
     fn the_profile_is_read_from_the_file_axon_profile_names() {
         assert_eq!(agent(|_| None).unwrap(), ProfileConfig::default());
 
@@ -891,6 +938,7 @@ allow = ["measure"]
         let vars = |name: &str| (name == "LAB_TOKEN").then(|| "t0k".to_string());
         McpFiles {
             profile,
+            exclude: vec![],
             dir: Some(dir),
             lookup: Box::new(vars),
         }
@@ -969,18 +1017,72 @@ command = "/bin/other"
 
         let only = McpFiles {
             profile: profile.clone(),
+            exclude: vec![],
             dir: Some(home.path().join(".axon")),
             lookup: Box::new(no_vars),
         }
         .only_profile();
+        let cwd = home.path().canonicalize().unwrap();
         fs::write(
             home.path().join(".axon/mcp.toml"),
             "[mcp_servers.x]\ncommand = 'x'",
         )
         .unwrap();
+        fs::write(
+            home.path().join(".axon/local.toml"),
+            format!(
+                "[projects.\"{}\".mcp_servers.y]\ncommand = 'y'",
+                cwd.display()
+            ),
+        )
+        .unwrap();
         assert_eq!(
-            only.servers(Path::new("/")).unwrap(),
+            only.servers(&cwd).unwrap(),
             [(Scope::Profile, profile[0].clone())]
+        );
+    }
+
+    #[test]
+    fn a_profile_can_leave_out_the_user_and_local_scopes() {
+        let excluded = |text: &str| profile(text, no_vars).map(|p| p.mcp_exclude_scopes);
+
+        assert_eq!(excluded(""), Ok(vec![]));
+        assert_eq!(
+            excluded("mcp_exclude_scopes = ['user', 'local']"),
+            Ok(vec![Scope::User, Scope::Local])
+        );
+        assert_eq!(
+            excluded("mcp_exclude_scopes = ['project']"),
+            Err("mcp_exclude_scopes: project can't be left out; only user and local can".into())
+        );
+
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".axon");
+        fs::create_dir(&dir).unwrap();
+        // Broken, so reading it would be an error.
+        fs::write(dir.join("mcp.toml"), "nope").unwrap();
+        let cwd = home.path().canonicalize().unwrap();
+        let local = format!(
+            "[projects.\"{}\".mcp_servers.game]\ncommand = 'g'",
+            cwd.display()
+        );
+        fs::write(dir.join("local.toml"), local).unwrap();
+        let files = |exclude| McpFiles {
+            profile: vec![],
+            exclude,
+            dir: Some(dir.clone()),
+            lookup: Box::new(no_vars),
+        };
+
+        assert_eq!(
+            files(vec![Scope::User]).servers(&cwd).unwrap(),
+            [(Scope::Local, stdio("game", "g"))]
+        );
+        assert_eq!(
+            files(vec![Scope::User, Scope::Local])
+                .servers(&cwd)
+                .unwrap(),
+            []
         );
     }
 

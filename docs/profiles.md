@@ -29,6 +29,7 @@ Every field is optional.
 | `system_prompt` | Replaces Axon's own system prompt |
 | `tools` | The built-in tools the model gets. Leave it out for all of them; `[]` gives none |
 | `mcp_servers` | MCP servers every session with this profile connects to, by name; see below |
+| `mcp_exclude_scopes` | Scopes whose [MCP servers](mcp.md) this profile's sessions leave out: `"user"`, `"local"` |
 
 The built-in tools are `read_file`, `list_dir`, `grep`, `find`, `write_file`, `edit_file` and `run_command`.
 
@@ -70,7 +71,7 @@ A stdio server's stderr is dropped, so it can't draw over the TUI.
 
 ## Errors
 
-Axon stops with an error if the profile can't be read or parsed, names an unknown field or built-in tool, gives a server a field of the other type or a `url` that isn't `http://` or `https://`, or uses a `${VAR}` that's unset (or empty) and has no default.
+Axon stops with an error if the profile can't be read or parsed, names an unknown field or built-in tool, leaves out a scope other than `user` or `local`, gives a server a field of the other type or a `url` that isn't `http://` or `https://`, or uses a `${VAR}` that's unset (or empty) and has no default.
 
 A server's tools are known only once Axon connects to it. So a server that fails to start or can't be reached, a header that isn't valid, or an `allow` entry its server doesn't list, is reported as an error when a session starts, not when Axon starts.
 
