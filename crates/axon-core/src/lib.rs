@@ -17,7 +17,7 @@ mod test_support;
 mod tools;
 mod turn;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use axon_protocol::{McpServer, Resume, SessionError, SessionFactory, SessionHandle};
@@ -41,8 +41,44 @@ pub struct AgentConfig {
     pub system_prompt: Option<String>,
     /// The built-in tools offered to the model, by name; None offers all.
     pub tools: Option<Vec<String>>,
-    /// MCP servers every session connects to, next to the ones a client sends.
-    pub mcp_servers: Vec<McpServer>,
+}
+
+/// Where a configured MCP server comes from. Of servers with the same name
+/// the narrowest is used: local, then profile, then user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Scope {
+    /// For one folder.
+    Local,
+    /// The profile's, for any folder.
+    Profile,
+    /// The user's, for every folder.
+    User,
+}
+
+impl Scope {
+    /// Names the scope in messages.
+    pub fn name(self) -> &'static str {
+        match self {
+            Scope::Local => "local",
+            Scope::Profile => "profile",
+            Scope::User => "user",
+        }
+    }
+}
+
+/// The MCP servers configured for a session, next to the ones a client sends.
+pub trait McpConfig: Send + Sync {
+    /// The servers configured for a session in `cwd`, a canonical path, each
+    /// with its scope; or why they can't be read.
+    fn servers(&self, cwd: &Path) -> Result<Vec<(Scope, McpServer)>, String>;
+}
+
+/// The same servers for every session.
+#[cfg(test)]
+impl McpConfig for Vec<(Scope, McpServer)> {
+    fn servers(&self, _cwd: &Path) -> Result<Vec<(Scope, McpServer)>, String> {
+        Ok(self.clone())
+    }
 }
 
 /// The names of the built-in tools.
@@ -57,15 +93,22 @@ pub fn tool_names() -> Vec<String> {
 pub struct CoreFactory {
     config: ModelConfig,
     agent: AgentConfig,
+    mcp: Box<dyn McpConfig>,
     /// Sessions are saved under here, a folder per working directory.
     sessions: PathBuf,
 }
 
 impl CoreFactory {
-    pub fn new(config: ModelConfig, agent: AgentConfig, sessions: PathBuf) -> Self {
+    pub fn new(
+        config: ModelConfig,
+        agent: AgentConfig,
+        mcp: Box<dyn McpConfig>,
+        sessions: PathBuf,
+    ) -> Self {
         Self {
             config,
             agent,
+            mcp,
             sessions,
         }
     }
@@ -87,6 +130,7 @@ impl SessionFactory for CoreFactory {
         let cwd = cwd
             .canonicalize()
             .map_err(|e| SessionError::Start(format!("{}: {e}", cwd.display())))?;
+        let configured = self.mcp.servers(&cwd).map_err(SessionError::Start)?;
         let (store, saved) = Store::open(&self.sessions, &cwd, &self.config.model, &resume)
             .map_err(|e| SessionError::Start(format!("{e:#}")))?
             .ok_or(SessionError::NotFound)?;
@@ -104,7 +148,6 @@ impl SessionFactory for CoreFactory {
             .iter()
             .map(|tool| tools::name(tool).to_string())
             .collect();
-        let configured = self.agent.mcp_servers.clone();
         let mcp = mcp::start(mcp_servers, configured, cwd.clone(), taken);
         Ok(session::spawn(
             Agent {
@@ -136,14 +179,18 @@ mod tests {
 
     /// A factory saving sessions in a temporary folder, which it returns too.
     fn factory(base_url: String) -> (CoreFactory, tempfile::TempDir) {
-        factory_with(base_url, AgentConfig::default())
+        factory_with(base_url, AgentConfig::default(), Box::new(vec![]))
     }
 
-    /// Like `factory`, with what a profile set.
-    fn factory_with(base_url: String, agent: AgentConfig) -> (CoreFactory, tempfile::TempDir) {
+    /// Like `factory`, with what a profile set and the configured servers.
+    fn factory_with(
+        base_url: String,
+        agent: AgentConfig,
+        mcp: Box<dyn McpConfig>,
+    ) -> (CoreFactory, tempfile::TempDir) {
         let root = tempfile::tempdir().unwrap();
         (
-            CoreFactory::new(config(base_url), agent, root.path().into()),
+            CoreFactory::new(config(base_url), agent, mcp, root.path().into()),
             root,
         )
     }
@@ -210,9 +257,8 @@ mod tests {
         let agent = AgentConfig {
             system_prompt: Some("You are BUDDY.".into()),
             tools: Some(vec!["grep".into(), "read_file".into()]),
-            ..AgentConfig::default()
         };
-        let (factory, _root) = factory_with(api_url(&server), agent);
+        let (factory, _root) = factory_with(api_url(&server), agent, Box::new(vec![]));
         let mut handle = factory
             .new_session(".".into(), Resume::New, vec![])
             .unwrap();
@@ -239,7 +285,7 @@ mod tests {
             tools: Some(vec![]),
             ..AgentConfig::default()
         };
-        let (factory, _root) = factory_with(api_url(&server), agent);
+        let (factory, _root) = factory_with(api_url(&server), agent, Box::new(vec![]));
         let mut handle = factory
             .new_session(".".into(), Resume::New, vec![])
             .unwrap();
@@ -253,23 +299,35 @@ mod tests {
         assert!(system.starts_with("You are Axon"), "{system}");
     }
 
+    /// Gives each session the servers configured for its folder, and
+    /// remembers the folders it was asked about.
+    struct PerFolder(std::sync::Arc<std::sync::Mutex<Vec<PathBuf>>>);
+
+    impl McpConfig for PerFolder {
+        fn servers(&self, cwd: &Path) -> Result<Vec<(Scope, McpServer)>, String> {
+            self.0.lock().unwrap().push(cwd.into());
+            Ok(vec![(
+                Scope::Local,
+                McpServer {
+                    name: "gone".into(),
+                    transport: axon_protocol::McpTransport::Stdio {
+                        command: "/no/such/server".into(),
+                        args: vec![],
+                        env: vec![],
+                    },
+                    allow: vec![],
+                },
+            )])
+        }
+    }
+
     #[tokio::test]
-    async fn every_session_starts_the_profiles_mcp_servers() {
+    async fn every_session_starts_the_servers_configured_for_its_folder() {
         let server = MockServer::start().await;
         respond(&server, reply(&["Hi"])).await;
-        let agent = AgentConfig {
-            mcp_servers: vec![McpServer {
-                name: "gone".into(),
-                transport: axon_protocol::McpTransport::Stdio {
-                    command: "/no/such/server".into(),
-                    args: vec![],
-                    env: vec![],
-                },
-                allow: vec![],
-            }],
-            ..AgentConfig::default()
-        };
-        let (factory, _root) = factory_with(api_url(&server), agent);
+        let folders = std::sync::Arc::default();
+        let mcp = Box::new(PerFolder(std::sync::Arc::clone(&folders)));
+        let (factory, _root) = factory_with(api_url(&server), AgentConfig::default(), mcp);
         // Like the TUI: the frontend sends no servers of its own.
         let mut handle = factory
             .new_session(".".into(), Resume::New, vec![])
@@ -282,6 +340,28 @@ mod tests {
             panic!("{events:?}")
         };
         assert!(message.starts_with("MCP server gone: "), "{message}");
+        let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+        assert_eq!(*folders.lock().unwrap(), [cwd]);
+    }
+
+    struct Broken;
+
+    impl McpConfig for Broken {
+        fn servers(&self, _cwd: &Path) -> Result<Vec<(Scope, McpServer)>, String> {
+            Err("~/.axon/mcp.toml: bad".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn servers_that_cant_be_read_stop_the_session_from_starting() {
+        let (factory, _root) = factory_with(
+            "http://unused".into(),
+            AgentConfig::default(),
+            Box::new(Broken),
+        );
+        let result = factory.new_session(".".into(), Resume::New, vec![]);
+
+        assert!(matches!(result, Err(SessionError::Start(e)) if e == "~/.axon/mcp.toml: bad"));
     }
 
     #[tokio::test]

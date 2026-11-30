@@ -19,12 +19,22 @@ async fn main() -> Result<()> {
         Cli::Tui(resume) => {
             let config = axon_config::Config::from_env()?;
             let settings = tui_settings(config.paste_token_chars);
-            let factory = CoreFactory::new(config.model, config.agent, config.sessions);
+            let factory = CoreFactory::new(
+                config.model,
+                config.agent,
+                Box::new(config.mcp),
+                config.sessions,
+            );
             axon_tui::run(&factory, settings, resume).await?
         }
         Cli::Acp => {
             let config = axon_config::Config::from_env()?;
-            let factory = CoreFactory::new(config.model, config.agent, config.sessions);
+            let factory = CoreFactory::new(
+                config.model,
+                config.agent,
+                Box::new(config.mcp),
+                config.sessions,
+            );
             axon_acp::serve(Arc::new(factory)).await?
         }
     }

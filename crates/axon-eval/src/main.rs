@@ -41,7 +41,13 @@ async fn main() -> Result<()> {
     let out = cli.out.canonicalize()?;
     share_build(&out)?;
     let model = config.model.model.clone();
-    let factory = CoreFactory::new(config.model, config.agent, out.join("sessions"));
+    // Only the profile's servers, so results don't depend on the machine.
+    let factory = CoreFactory::new(
+        config.model,
+        config.agent,
+        Box::new(config.mcp.only_profile()),
+        out.join("sessions"),
+    );
     let scores = tokio::select! {
         scores = suite::suite(&factory, &tasks, cli.runs, &model, &out, run::LIMITS) => scores,
         _ = tokio::signal::ctrl_c() => Err(anyhow!("interrupted")),

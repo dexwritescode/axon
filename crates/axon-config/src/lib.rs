@@ -1,13 +1,16 @@
-//! Axon's configuration, read from env vars and the profile file
-//! `AXON_PROFILE` names. The only place config is read.
+//! Axon's configuration, read from env vars, the profile file
+//! `AXON_PROFILE` names and the MCP server files in `~/.axon`. The only
+//! place config is read.
 
 use std::collections::BTreeMap;
 use std::env;
+use std::fmt;
 use std::fs;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use axon_core::{AgentConfig, Backend, ModelConfig, RequestPause};
+use axon_core::{AgentConfig, Backend, McpConfig, ModelConfig, RequestPause, Scope};
 use axon_protocol::{McpServer, McpTransport};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
@@ -18,6 +21,8 @@ pub struct Config {
     pub model: ModelConfig,
     /// What the profile in `AXON_PROFILE` sets; the default without one.
     pub agent: AgentConfig,
+    /// The MCP servers configured for each session.
+    pub mcp: McpFiles,
     /// Where sessions are saved.
     pub sessions: PathBuf,
     /// How long a paste is before the TUI shows it as a token; None leaves
@@ -32,16 +37,142 @@ impl Config {
     }
 
     fn read(
-        lookup: impl Fn(&str) -> Option<String>,
+        lookup: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
         home: Option<PathBuf>,
     ) -> Result<Self, ConfigError> {
-        let lookup = |name: &str| lookup(name).filter(|value| !value.is_empty());
+        let lookup = move |name: &str| lookup(name).filter(|value| !value.is_empty());
+        let profile = agent(&lookup)?;
         Ok(Self {
-            model: model(lookup)?,
-            agent: agent(lookup)?,
-            sessions: sessions_dir(lookup, home)?,
-            paste_token_chars: paste_token_chars(lookup)?,
+            model: model(&lookup)?,
+            agent: profile.agent,
+            sessions: sessions_dir(&lookup, home.clone())?,
+            paste_token_chars: paste_token_chars(&lookup)?,
+            mcp: McpFiles {
+                profile: profile.mcp_servers,
+                dir: home.map(|home| home.join(".axon")),
+                lookup: Box::new(lookup),
+            },
         })
+    }
+}
+
+/// The MCP servers configured for a session: the profile's, the user's in
+/// `~/.axon/mcp.toml`, and the session folder's own in `~/.axon/local.toml`.
+/// The files are read for each session, so a change reaches the next one.
+pub struct McpFiles {
+    profile: Vec<McpServer>,
+    /// `~/.axon`, where the user and local files are; None reads only the
+    /// profile's servers.
+    dir: Option<PathBuf>,
+    /// Fills in the `${VAR}`s of the files' servers.
+    lookup: Box<Lookup>,
+}
+
+/// Looks up an environment variable.
+type Lookup = dyn Fn(&str) -> Option<String> + Send + Sync;
+
+impl McpFiles {
+    /// Only the profile's servers, so what runs doesn't depend on the
+    /// machine's user and local servers (evals).
+    pub fn only_profile(self) -> Self {
+        Self { dir: None, ..self }
+    }
+}
+
+impl fmt::Debug for McpFiles {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("McpFiles")
+            .field("profile", &self.profile)
+            .field("dir", &self.dir)
+            .finish_non_exhaustive()
+    }
+}
+
+impl McpConfig for McpFiles {
+    fn servers(&self, cwd: &Path) -> Result<Vec<(Scope, McpServer)>, String> {
+        let mut servers: Vec<_> = self
+            .profile
+            .iter()
+            .map(|server| (Scope::Profile, server.clone()))
+            .collect();
+        let Some(dir) = &self.dir else {
+            return Ok(servers);
+        };
+        let lookup = &self.lookup;
+        let user = dir.join("mcp.toml");
+        if let Some(text) = read_if_there(&user)? {
+            let in_file = |message: String| format!("{}: {message}", user.display());
+            let file: ServersFile = toml::from_str(&text).map_err(|e| in_file(e.to_string()))?;
+            servers.extend(servers_of(file, "", Scope::User, lookup).map_err(in_file)?);
+        }
+        let local = dir.join("local.toml");
+        if let Some(text) = read_if_there(&local)? {
+            let in_file = |message: String| format!("{}: {message}", local.display());
+            let file: LocalFile = toml::from_str(&text).map_err(|e| in_file(e.to_string()))?;
+            let mut matched: Option<String> = None;
+            for (folder, project) in file.projects {
+                let at = format!("projects.\"{folder}\"");
+                if !Path::new(&folder).is_absolute() {
+                    return Err(in_file(format!("{at}: not an absolute path")));
+                }
+                if Path::new(&folder)
+                    .canonicalize()
+                    .is_ok_and(|folder| folder == cwd)
+                {
+                    if let Some(first) = matched {
+                        return Err(in_file(format!("{first} and {at} are the same folder")));
+                    }
+                    let found = servers_of(project, &format!("{at}."), Scope::Local, lookup)
+                        .map_err(in_file)?;
+                    servers.extend(found);
+                    matched = Some(at);
+                }
+            }
+        }
+        Ok(servers)
+    }
+}
+
+/// A file of servers: `~/.axon/mcp.toml`, or one folder's in `local.toml`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServersFile {
+    #[serde(default)]
+    mcp_servers: BTreeMap<String, ServerEntry>,
+}
+
+/// `~/.axon/local.toml`: each folder's own servers, by its absolute path.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalFile {
+    #[serde(default)]
+    projects: BTreeMap<String, ServersFile>,
+}
+
+/// The servers of `file` in `scope`, their `${VAR}`s filled in; an error
+/// names the server, after `at`.
+fn servers_of(
+    file: ServersFile,
+    at: &str,
+    scope: Scope,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<Vec<(Scope, McpServer)>, String> {
+    file.mcp_servers
+        .into_iter()
+        .map(|(name, entry)| {
+            let server =
+                server(&name, entry, lookup).map_err(|e| format!("{at}mcp_servers.{name}: {e}"))?;
+            Ok((scope, server))
+        })
+        .collect()
+}
+
+/// The text of the file at `path`, or None when there is no such file.
+fn read_if_there(path: &Path) -> Result<Option<String>, String> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
     }
 }
 
@@ -155,10 +286,17 @@ struct ServerEntry {
     allow: Vec<String>,
 }
 
+/// What a profile configures.
+#[derive(Debug, Default, PartialEq)]
+struct ProfileConfig {
+    agent: AgentConfig,
+    mcp_servers: Vec<McpServer>,
+}
+
 /// The profile file `AXON_PROFILE` names, or the default without one.
-fn agent(lookup: impl Fn(&str) -> Option<String>) -> Result<AgentConfig, ConfigError> {
+fn agent(lookup: impl Fn(&str) -> Option<String>) -> Result<ProfileConfig, ConfigError> {
     let Some(path) = lookup("AXON_PROFILE") else {
-        return Ok(AgentConfig::default());
+        return Ok(ProfileConfig::default());
     };
     let path = PathBuf::from(path);
     let error = |message| ConfigError::Profile {
@@ -171,7 +309,7 @@ fn agent(lookup: impl Fn(&str) -> Option<String>) -> Result<AgentConfig, ConfigE
 
 /// Parse a profile, checking that it names only built-in tools, and fill
 /// in the `${VAR}`s of its servers from `lookup`.
-fn profile(text: &str, lookup: impl Fn(&str) -> Option<String>) -> Result<AgentConfig, String> {
+fn profile(text: &str, lookup: impl Fn(&str) -> Option<String>) -> Result<ProfileConfig, String> {
     let profile: Profile = toml::from_str(text).map_err(|e| e.to_string())?;
     if profile.allow.is_some() {
         return Err("allow moved into each server: [mcp_servers.<name>] allow = [...]".into());
@@ -192,9 +330,11 @@ fn profile(text: &str, lookup: impl Fn(&str) -> Option<String>) -> Result<AgentC
             server(&name, entry, &lookup).map_err(|e| format!("mcp_servers.{name}: {e}"))
         })
         .collect::<Result<_, _>>()?;
-    Ok(AgentConfig {
-        system_prompt: profile.system_prompt,
-        tools: profile.tools,
+    Ok(ProfileConfig {
+        agent: AgentConfig {
+            system_prompt: profile.system_prompt,
+            tools: profile.tools,
+        },
         mcp_servers,
     })
 }
@@ -444,7 +584,7 @@ mod tests {
     #[test]
     fn a_profile_sets_the_system_prompt_and_tools() {
         let text = "system_prompt = \"\"\"\nYou are BUDDY.\nBe brief.\"\"\"\ntools = [\"read_file\", \"grep\"]";
-        let config = profile(text, no_vars).unwrap();
+        let config = profile(text, no_vars).unwrap().agent;
 
         assert_eq!(
             config.system_prompt.as_deref(),
@@ -638,8 +778,11 @@ allow = ["measure"]
 
     #[test]
     fn a_profile_may_leave_fields_out_or_turn_every_tool_off() {
-        assert_eq!(profile("", no_vars).unwrap(), AgentConfig::default());
-        assert_eq!(profile("tools = []", no_vars).unwrap().tools, Some(vec![]));
+        assert_eq!(profile("", no_vars).unwrap(), ProfileConfig::default());
+        assert_eq!(
+            profile("tools = []", no_vars).unwrap().agent.tools,
+            Some(vec![])
+        );
     }
 
     #[test]
@@ -659,14 +802,14 @@ allow = ["measure"]
 
     #[test]
     fn the_profile_is_read_from_the_file_axon_profile_names() {
-        assert_eq!(agent(|_| None).unwrap(), AgentConfig::default());
+        assert_eq!(agent(|_| None).unwrap(), ProfileConfig::default());
 
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("buddy.toml");
         fs::write(&file, "tools = []").unwrap();
         let path = file.to_str().unwrap().to_string();
         let set = |name: &str| (name == "AXON_PROFILE").then(|| path.clone());
-        assert_eq!(agent(set).unwrap().tools, Some(vec![]));
+        assert_eq!(agent(set).unwrap().agent.tools, Some(vec![]));
 
         fs::write(&file, "tools = ['rm']").unwrap();
         let message = agent(set).unwrap_err().to_string();
@@ -698,5 +841,184 @@ allow = ["measure"]
         assert_eq!(config.sessions, PathBuf::from("/home/u/.axon/sessions"));
         assert_eq!(config.paste_token_chars, None);
         assert_eq!(config.agent, AgentConfig::default());
+        assert_eq!(config.mcp.dir, Some(PathBuf::from("/home/u/.axon")));
+
+        let homeless = Config::read(empty, None);
+        // Sessions need a home folder (or AXON_SESSIONS_DIR); servers don't.
+        let sessions = |name: &str| (name == "AXON_SESSIONS_DIR").then(|| "/s".to_string());
+        assert!(homeless.is_err());
+        assert_eq!(Config::read(sessions, None).unwrap().mcp.dir, None);
+    }
+
+    #[test]
+    fn a_local_entry_written_through_a_symlink_is_for_the_folder_it_points_to() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let cwd = project.path().canonicalize().unwrap();
+        let link = home.path().join("game");
+        std::os::unix::fs::symlink(&cwd, &link).unwrap();
+        let entry = |key: &Path| {
+            format!(
+                "[projects.\"{}\".mcp_servers.game]\ncommand = 'g'\n",
+                key.display()
+            )
+        };
+
+        let servers = configured(vec![], None, Some(&entry(&link)), &cwd, home.path());
+        assert_eq!(servers.unwrap(), [(Scope::Local, stdio("game", "g"))]);
+
+        let both = format!("{}{}", entry(&link), entry(&cwd).replace("game]", "other]"));
+        let error = configured(vec![], None, Some(&both), &cwd, home.path()).unwrap_err();
+        assert!(error.ends_with("are the same folder"), "{error}");
+    }
+
+    /// The servers `files` configure for a session in `cwd`, with `~/.axon`
+    /// holding `user` (mcp.toml) and `local` (local.toml) when given.
+    fn configured(
+        profile: Vec<McpServer>,
+        user: Option<&str>,
+        local: Option<&str>,
+        cwd: &Path,
+        home: &Path,
+    ) -> Result<Vec<(Scope, McpServer)>, String> {
+        let dir = home.join(".axon");
+        fs::create_dir_all(&dir).unwrap();
+        for (name, text) in [("mcp.toml", user), ("local.toml", local)] {
+            if let Some(text) = text {
+                fs::write(dir.join(name), text).unwrap();
+            }
+        }
+        let vars = |name: &str| (name == "LAB_TOKEN").then(|| "t0k".to_string());
+        McpFiles {
+            profile,
+            dir: Some(dir),
+            lookup: Box::new(vars),
+        }
+        .servers(cwd)
+    }
+
+    fn stdio(name: &str, command: &str) -> McpServer {
+        McpServer {
+            name: name.into(),
+            transport: McpTransport::Stdio {
+                command: command.into(),
+                args: vec![],
+                env: vec![],
+            },
+            allow: vec![],
+        }
+    }
+
+    #[test]
+    fn a_session_gets_the_profiles_the_users_and_its_folders_servers() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let cwd = project.path().canonicalize().unwrap();
+        let user = r#"
+[mcp_servers.lab]
+type = "http"
+url = "http://lab.local/mcp"
+headers = { Authorization = "Bearer ${LAB_TOKEN}" }
+"#;
+        let local = format!(
+            r#"
+[projects."{}".mcp_servers.game]
+command = "/bin/game"
+
+[projects."/somewhere/else".mcp_servers.other]
+command = "/bin/other"
+"#,
+            // Written as the user may have, not resolved.
+            project.path().display()
+        );
+
+        let servers = configured(
+            vec![stdio("buddy", "/bin/buddy")],
+            Some(user),
+            Some(&local),
+            &cwd,
+            home.path(),
+        )
+        .unwrap();
+
+        let lab = McpServer {
+            name: "lab".into(),
+            transport: McpTransport::Http {
+                url: "http://lab.local/mcp".into(),
+                headers: vec![("Authorization".into(), "Bearer t0k".into())],
+            },
+            allow: vec![],
+        };
+        assert_eq!(
+            servers,
+            [
+                (Scope::Profile, stdio("buddy", "/bin/buddy")),
+                (Scope::User, lab),
+                (Scope::Local, stdio("game", "/bin/game")),
+            ]
+        );
+    }
+
+    #[test]
+    fn without_the_files_or_a_home_folder_only_the_profiles_servers_are_used() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = vec![stdio("buddy", "/bin/buddy")];
+
+        let none = configured(profile.clone(), None, None, Path::new("/"), home.path());
+        assert_eq!(none.unwrap(), [(Scope::Profile, profile[0].clone())]);
+
+        let only = McpFiles {
+            profile: profile.clone(),
+            dir: Some(home.path().join(".axon")),
+            lookup: Box::new(no_vars),
+        }
+        .only_profile();
+        fs::write(
+            home.path().join(".axon/mcp.toml"),
+            "[mcp_servers.x]\ncommand = 'x'",
+        )
+        .unwrap();
+        assert_eq!(
+            only.servers(Path::new("/")).unwrap(),
+            [(Scope::Profile, profile[0].clone())]
+        );
+    }
+
+    #[test]
+    fn a_bad_server_file_is_an_error_naming_the_file_and_the_server() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".axon");
+        let cwd = Path::new("/");
+        let error = |user: Option<&str>, local: Option<&str>| {
+            let _ = fs::remove_file(dir.join("mcp.toml"));
+            let _ = fs::remove_file(dir.join("local.toml"));
+            configured(vec![], user, local, cwd, home.path()).unwrap_err()
+        };
+        let user = dir.join("mcp.toml").display().to_string();
+        let local = dir.join("local.toml").display().to_string();
+
+        assert_eq!(
+            error(Some("[mcp_servers.x]\nargs = []"), None),
+            format!("{user}: mcp_servers.x: command is missing")
+        );
+        let typo = error(Some("[mcp_server.x]\ncommand = 'x'"), None);
+        assert!(
+            typo.starts_with(&format!("{user}: ")) && typo.contains("mcp_server"),
+            "{typo}"
+        );
+        assert_eq!(
+            error(
+                None,
+                Some("[projects.\"/\".mcp_servers.x]\ncommand = '${NOPE}'")
+            ),
+            format!("{local}: projects.\"/\".mcp_servers.x: NOPE is not set")
+        );
+        assert_eq!(
+            error(
+                None,
+                Some("[projects.\"src/game\".mcp_servers.x]\ncommand = 'x'")
+            ),
+            format!("{local}: projects.\"src/game\": not an absolute path")
+        );
     }
 }
