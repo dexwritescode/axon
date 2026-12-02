@@ -180,6 +180,11 @@ async fn drive(mut session: SessionHandle, prompt: &str, limit: Duration) -> Tur
                 let approve = Command::Approval { id, approve: true };
                 let _ = session.commands.send(approve).await;
             }
+            // Nobody is there to answer: the model gets "The user didn't answer."
+            Event::QuestionAsked { id, .. } => {
+                let answer = Command::Answer { id, answer: None };
+                let _ = session.commands.send(answer).await;
+            }
             Event::ToolCallStarted { .. } => turn.tool_calls += 1,
             Event::ToolCallFinished { result, .. } => match result {
                 ToolResult::Failed(_) => turn.tool_failures += 1,

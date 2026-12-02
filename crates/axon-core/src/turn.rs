@@ -25,13 +25,21 @@ use crate::tools::{self, Action, Printed, Seen};
 const CANCELLED: &str = "cancelled by user";
 const REJECTED: &str = "the user rejected this tool call";
 const SKIPPED: &str = "not run: the user rejected an earlier tool call";
+const NO_ANSWER: &str = "The user didn't answer.";
 const EMPTY: &str = "Your last reply was empty: no text and no tool call. \
     If you meant to call a tool, call it now; otherwise give your answer.";
 
-/// The user's answer to an `ApprovalRequested` event.
-pub(crate) struct Approval {
+/// The user's answer to the `ApprovalRequested` or `QuestionAsked` event of
+/// tool call `id`.
+pub(crate) struct Answer {
     pub(crate) id: u64,
-    pub(crate) approve: bool,
+    pub(crate) reply: UserReply,
+}
+
+pub(crate) enum UserReply {
+    Approve(bool),
+    /// `None`: no answer.
+    Text(Option<String>),
 }
 
 /// What a turn needs besides the history.
@@ -59,7 +67,7 @@ impl Agent {
     /// When `cancel` fires, the turn stops at the next safe point and leaves
     /// `history` valid: a partial reply is kept without its tool calls, and
     /// tool calls not yet run are answered with "cancelled by user".
-    /// File changes and commands wait for an answer on `approvals`; a
+    /// File changes, commands and questions wait for an answer on `answers`; a
     /// rejection ends the turn, so the user can say what they want instead.
     /// A reply with neither text nor tool calls is answered once, telling the
     /// model so, before the next request; a second one in a row ends the turn.
@@ -69,7 +77,7 @@ impl Agent {
         &self,
         history: &mut Vec<ChatCompletionRequestMessage>,
         events: &mpsc::Sender<Event>,
-        approvals: &mut mpsc::UnboundedReceiver<Approval>,
+        answers: &mut mpsc::UnboundedReceiver<Answer>,
         last_call: &mut u64,
         cancel: &CancellationToken,
     ) -> Result<StopReason> {
@@ -127,7 +135,7 @@ impl Agent {
                     *last_call += 1;
                     let asking = Asking {
                         id: *last_call,
-                        approvals: &mut *approvals,
+                        answers: &mut *answers,
                         cancel,
                     };
                     let outcome = self.run_tool(&call, events, asking).await?;
@@ -293,6 +301,11 @@ impl Agent {
                     },
                     answer => Outcome::not_approved(answer),
                 },
+                Ok(Action::Ask { question }) => match asking.question(question, events).await? {
+                    Some(Some(answer)) => Outcome::output(answer),
+                    Some(None) => Outcome::output(NO_ANSWER.into()),
+                    None => Outcome::not_approved(None),
+                },
                 Err(error) => Outcome::failed(error),
             }
         };
@@ -405,7 +418,7 @@ impl Outcome {
 /// One tool call that may ask the user: its id and where answers come from.
 struct Asking<'a> {
     id: u64,
-    approvals: &'a mut mpsc::UnboundedReceiver<Approval>,
+    answers: &'a mut mpsc::UnboundedReceiver<Answer>,
     cancel: &'a CancellationToken,
 }
 
@@ -413,18 +426,47 @@ impl Asking<'_> {
     /// Show `change` and wait for the user: their answer, or `None` if the
     /// turn is cancelled first. Answers to other calls are ignored.
     async fn ask(&mut self, change: Change, events: &mpsc::Sender<Event>) -> Result<Option<bool>> {
-        events
-            .send(Event::ApprovalRequested {
-                id: self.id,
-                change,
-            })
-            .await?;
+        let event = Event::ApprovalRequested {
+            id: self.id,
+            change,
+        };
+        Ok(self.wait(event, events).await?.map(|reply| match reply {
+            UserReply::Approve(yes) => yes,
+            UserReply::Text(_) => false,
+        }))
+    }
+
+    /// Ask the user `question` and wait: their answer (`None` inside when
+    /// they gave none), or `None` if the turn is cancelled first.
+    async fn question(
+        &mut self,
+        question: String,
+        events: &mpsc::Sender<Event>,
+    ) -> Result<Option<Option<String>>> {
+        let event = Event::QuestionAsked {
+            id: self.id,
+            question,
+        };
+        Ok(self.wait(event, events).await?.map(|reply| match reply {
+            UserReply::Text(text) => text.filter(|text| !text.trim().is_empty()),
+            UserReply::Approve(_) => None,
+        }))
+    }
+
+    /// Send `event` and wait for the reply to this call, or `None` if the
+    /// turn is cancelled first. Replies to other calls are ignored.
+    async fn wait(
+        &mut self,
+        event: Event,
+        events: &mpsc::Sender<Event>,
+    ) -> Result<Option<UserReply>> {
+        events.send(event).await?;
         loop {
             tokio::select! {
                 biased;
                 _ = self.cancel.cancelled() => return Ok(None),
-                approval = self.approvals.recv() => match approval {
-                    Some(approval) if approval.id == self.id => return Ok(Some(approval.approve)),
+                answer = self.answers.recv() => match answer {
+                    Some(answer) if answer.id == self.id => return Ok(Some(answer.reply)),
                     Some(_) => {}
                     None => return Ok(None),
                 },
@@ -470,8 +512,8 @@ fn assistant_message(text: String, calls: &[ToolCall]) -> Result<ChatCompletionR
 mod tests {
     use super::*;
     use crate::test_support::{
-        agent, chunk, client_error, delta, end, prompt, prompt_answering, reply, respond,
-        sent_messages, spawn_started, sse, tool_calls,
+        agent, chunk, client_error, delta, end, prompt, prompt_answering, prompt_replying, reply,
+        respond, sent_messages, spawn_started, sse, tool_calls,
     };
     use axon_protocol::SessionHandle;
     use axon_protocol::{Change, Command};
@@ -1381,5 +1423,120 @@ mod tests {
         prompt(&mut handle, "never mind").await;
         let sent = &sent_messages(&server).await[1];
         assert_eq!(sent[2]["content"], CANCELLED);
+    }
+
+    const ASK: &str = r#"{"question":"Which colour?"}"#;
+
+    /// Prompt "ask", replying `answer` to every question.
+    async fn asked(handle: &mut SessionHandle, answer: Option<&str>) -> Vec<Event> {
+        let answer = answer.map(str::to_string);
+        prompt_replying(handle, "ask", |event| match event {
+            Event::QuestionAsked { id, .. } => vec![Command::Answer {
+                id: *id,
+                answer: answer.clone(),
+            }],
+            _ => vec![],
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn the_answer_to_a_question_is_the_tool_result() {
+        let (server, _dir, mut handle) = session_with_notes(25).await;
+        respond(&server, tool_calls(&[("c1", "ask_user", ASK)])).await;
+        respond(&server, reply(&["Blue it is."])).await;
+
+        let events = asked(&mut handle, Some("blue")).await;
+
+        assert_eq!(
+            events[1..3],
+            [
+                Event::QuestionAsked {
+                    id: 1,
+                    question: "Which colour?".into()
+                },
+                finished(1, ToolResult::Output("blue".into())),
+            ]
+        );
+        assert_eq!(sent_messages(&server).await[1][2]["content"], "blue");
+        assert_eq!(*events.last().unwrap(), end(StopReason::EndTurn));
+    }
+
+    #[tokio::test]
+    async fn no_answer_or_a_blank_one_tells_the_model_and_the_turn_goes_on() {
+        for answer in [None, Some("  ")] {
+            let (server, _dir, mut handle) = session_with_notes(25).await;
+            respond(&server, tool_calls(&[("c1", "ask_user", ASK)])).await;
+            respond(&server, reply(&["I'll pick."])).await;
+
+            let events = asked(&mut handle, answer).await;
+
+            assert_eq!(events[2], finished(1, ToolResult::Output(NO_ANSWER.into())));
+            assert_eq!(sent_messages(&server).await[1][2]["content"], NO_ANSWER);
+            assert_eq!(*events.last().unwrap(), end(StopReason::EndTurn));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_to_another_call_is_ignored() {
+        let (server, _dir, mut handle) = session_with_notes(25).await;
+        respond(&server, tool_calls(&[("c1", "ask_user", ASK)])).await;
+        respond(&server, reply(&["Ok."])).await;
+
+        let answer = |id, text: &str| Command::Answer {
+            id,
+            answer: Some(text.into()),
+        };
+        let events = prompt_replying(&mut handle, "ask", |event| match event {
+            Event::QuestionAsked { id, .. } => vec![answer(id + 1, "red"), answer(*id, "green")],
+            _ => vec![],
+        })
+        .await;
+
+        assert_eq!(events[2], finished(1, ToolResult::Output("green".into())));
+    }
+
+    #[tokio::test]
+    async fn cancel_while_asked_ends_the_turn_and_the_model_hears_it() {
+        let (server, _dir, mut handle) = session_with_notes(25).await;
+        respond(&server, tool_calls(&[("c1", "ask_user", ASK)])).await;
+
+        let events = prompt_replying(&mut handle, "ask", |event| match event {
+            Event::QuestionAsked { .. } => vec![Command::Cancel],
+            _ => vec![],
+        })
+        .await;
+
+        assert_eq!(
+            events[2..],
+            [
+                finished(1, ToolResult::Rejected),
+                end(StopReason::Cancelled)
+            ]
+        );
+        respond(&server, reply(&["Ok."])).await;
+        prompt(&mut handle, "never mind").await;
+        assert_eq!(sent_messages(&server).await[1][2]["content"], CANCELLED);
+    }
+
+    #[tokio::test]
+    async fn a_question_without_text_fails_without_asking() {
+        let (server, _dir, mut handle) = session_with_notes(25).await;
+        respond(
+            &server,
+            tool_calls(&[("c1", "ask_user", r#"{"question":" "}"#)]),
+        )
+        .await;
+        respond(&server, reply(&["Ok."])).await;
+
+        let events = asked(&mut handle, Some("blue")).await;
+
+        assert_eq!(
+            events[1],
+            finished(
+                1,
+                ToolResult::Failed("question must be a non-empty string".into())
+            )
+        );
     }
 }

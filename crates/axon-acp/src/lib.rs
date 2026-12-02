@@ -205,6 +205,13 @@ impl Prompt<'_> {
                         .await
                         .map_err(|_| ended())?;
                 }
+                // Questions over ACP come next (elicitation/create); until
+                // then the model learns the user can't be asked.
+                Event::QuestionAsked { id, .. } => self
+                    .commands
+                    .send(Command::Answer { id, answer: None })
+                    .await
+                    .map_err(|_| ended())?,
                 Event::ContextLimit { .. }
                 | Event::History { .. }
                 | Event::ToolCallStreaming { .. }

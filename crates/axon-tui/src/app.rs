@@ -10,6 +10,9 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKi
 
 use crate::prompt::Prompt;
 
+/// The tool that asks the user a question; its call shows as the question.
+const ASK_USER: &str = "ask_user";
+
 /// History rows one wheel notch scrolls.
 const WHEEL_ROWS: u32 = 3;
 
@@ -37,6 +40,9 @@ pub(crate) struct App {
     /// The id of a tool call waiting for y or n; its change is already in
     /// the history and the y/n prompt replaces the input.
     pub(crate) approval: Option<u64>,
+    /// A question waiting for an answer; the question is already in the
+    /// history and the input takes the answer.
+    pub(crate) question: Option<Question>,
     /// Names of the tool calls started and not yet finished, by id.
     pub(crate) calls: HashMap<u64, String>,
     /// The first history row shown, or `None` to follow the bottom.
@@ -44,6 +50,14 @@ pub(crate) struct App {
     /// The screen as last drawn.
     pub(crate) view: View,
     pub(crate) settings: Settings,
+}
+
+/// An `ask_user` call waiting for the user's answer.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Question {
+    pub(crate) id: u64,
+    /// What was in the input when the question came; it comes back after.
+    draft: Prompt,
 }
 
 /// How the TUI behaves, set by the binary.
@@ -112,6 +126,8 @@ pub(crate) enum Activity {
     },
     Running(String),
     Approving,
+    /// A question waits for the user's answer.
+    Answering,
     /// Waiting between model requests until the turn's `elapsed` reaches
     /// `until`; thinking after that.
     Cooling {
@@ -136,7 +152,15 @@ impl Turn {
 #[derive(Debug, PartialEq)]
 pub(crate) enum Action {
     Submit(Prompt),
-    Answer { id: u64, approve: bool },
+    Answer {
+        id: u64,
+        approve: bool,
+    },
+    /// The user's answer to a question; `None` when they sent nothing.
+    Reply {
+        id: u64,
+        answer: Option<String>,
+    },
     Cancel,
     Quit,
 }
@@ -158,6 +182,8 @@ pub(crate) enum Committed {
     },
     /// A change asked for approval, kept whatever the answer.
     Change(Change),
+    /// A question the model asked the user.
+    Question(String),
     Error(String),
     Cancelled,
 }
@@ -174,6 +200,9 @@ impl App {
         }
         if self.approval.is_some() {
             return self.on_approval_key(key);
+        }
+        if self.question.is_some() {
+            return self.on_question_key(key);
         }
         match (key.code, key.modifiers) {
             (KeyCode::Char('c'), KeyModifiers::CONTROL) if self.turn.is_none() => {
@@ -238,6 +267,52 @@ impl App {
         };
         self.set_activity(activity);
         Some(Action::Answer { id, approve })
+    }
+
+    /// While a question waits, the input takes the answer: Enter sends it
+    /// (`/exit` still quits), and the keys that stop a turn cancel it, as
+    /// during an approval. Up and Down move in the answer only.
+    fn on_question_key(&mut self, key: KeyEvent) -> Option<Action> {
+        match (key.code, key.modifiers) {
+            (KeyCode::Char('c' | 's'), KeyModifiers::CONTROL)
+            | (KeyCode::Enter, KeyModifiers::CONTROL)
+            | (KeyCode::Esc, _) => {
+                self.end_question();
+                self.cancel()
+            }
+            (KeyCode::Enter, _) if self.is_exit() => Some(Action::Quit),
+            (KeyCode::Enter, KeyModifiers::SHIFT) | (KeyCode::Char('j'), KeyModifiers::CONTROL) => {
+                self.input.insert('\n');
+                None
+            }
+            (KeyCode::Enter, _) => {
+                let answer = self.input.trimmed().expanded();
+                let id = self.end_question()?;
+                self.set_activity(Activity::Thinking);
+                let answer = (!answer.is_empty()).then_some(answer);
+                Some(Action::Reply { id, answer })
+            }
+            (KeyCode::Up, _) => {
+                self.input.up(self.view.input_width);
+                None
+            }
+            (KeyCode::Down, _) => {
+                self.input.down(self.view.input_width);
+                None
+            }
+            _ => {
+                self.edit(key);
+                None
+            }
+        }
+    }
+
+    /// Stop waiting for an answer and put the draft back in the input; the
+    /// question's id, if one was waiting.
+    fn end_question(&mut self) -> Option<u64> {
+        let question = self.question.take()?;
+        self.input = question.draft;
+        Some(question.id)
     }
 
     /// Send the input, or queue it while a turn runs.
@@ -386,7 +461,19 @@ impl App {
                 self.set_activity(Activity::Running(name.clone()));
                 self.calls.insert(id, name.clone());
                 let mut committed = self.take_reply();
-                committed.push(Committed::ToolCall { name, args });
+                // The question shows instead.
+                if name != ASK_USER {
+                    committed.push(Committed::ToolCall { name, args });
+                }
+                committed
+            }
+            Event::QuestionAsked { id, question } => {
+                self.set_activity(Activity::Answering);
+                self.end_question();
+                let draft = mem::take(&mut self.input);
+                self.question = Some(Question { id, draft });
+                let mut committed = self.take_reply();
+                committed.push(Committed::Question(question));
                 committed
             }
             Event::ApprovalRequested { id, change } => {
@@ -399,6 +486,7 @@ impl App {
             Event::ToolCallFinished { id, result } => {
                 self.set_activity(Activity::Thinking);
                 self.approval = None;
+                self.end_question();
                 let name = self.calls.remove(&id).unwrap_or_default();
                 vec![Committed::ToolResult { name, result }]
             }
@@ -438,6 +526,7 @@ impl App {
                     });
                 }
                 self.approval = None;
+                self.end_question();
                 self.calls.clear();
                 let mut committed = self.take_reply();
                 match stop {
@@ -1237,5 +1326,136 @@ mod tests {
         });
 
         assert_eq!(app.context_limit, Some(262144));
+    }
+
+    /// A turn that asked "Which colour?" while "half" was typed in the input.
+    fn questioned_app() -> App {
+        let mut app = busy_app();
+        type_text(&mut app, "half");
+        app.on_event(Event::ToolCallStarted {
+            id: 7,
+            name: "ask_user".into(),
+            args: r#"{"question":"Which colour?"}"#.into(),
+        });
+        app.on_event(Event::QuestionAsked {
+            id: 7,
+            question: "Which colour?".into(),
+        });
+        app
+    }
+
+    #[test]
+    fn a_question_commits_the_reply_and_itself_but_not_the_call() {
+        let mut app = busy_app();
+        app.on_event(delta("Let me check."));
+
+        let started = app.on_event(Event::ToolCallStarted {
+            id: 7,
+            name: "ask_user".into(),
+            args: "{}".into(),
+        });
+        let asked = app.on_event(Event::QuestionAsked {
+            id: 7,
+            question: "Which colour?".into(),
+        });
+
+        assert_eq!(started, [Committed::Agent("Let me check.".into())]);
+        assert_eq!(asked, [Committed::Question("Which colour?".into())]);
+        assert_eq!(*activity(&app), Activity::Answering);
+    }
+
+    #[test]
+    fn enter_sends_the_typed_answer_and_the_draft_comes_back() {
+        let mut app = questioned_app();
+        assert_eq!(app.input.text(), "", "the draft is put aside");
+
+        type_text(&mut app, "blue");
+        assert_eq!(
+            app.on_key(key(KeyCode::Enter)),
+            Some(Action::Reply {
+                id: 7,
+                answer: Some("blue".into())
+            })
+        );
+        assert!(app.question.is_none());
+        assert_eq!(app.input.text(), "half");
+        assert_eq!(*activity(&app), Activity::Thinking);
+    }
+
+    #[test]
+    fn an_empty_enter_is_no_answer() {
+        let mut app = questioned_app();
+        type_text(&mut app, "  ");
+
+        assert_eq!(
+            app.on_key(key(KeyCode::Enter)),
+            Some(Action::Reply {
+                id: 7,
+                answer: None
+            })
+        );
+    }
+
+    #[test]
+    fn shift_enter_adds_a_line_to_the_answer() {
+        let mut app = questioned_app();
+        type_text(&mut app, "a");
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        type_text(&mut app, "b");
+
+        assert_eq!(
+            app.on_key(key(KeyCode::Enter)),
+            Some(Action::Reply {
+                id: 7,
+                answer: Some("a\nb".into())
+            })
+        );
+    }
+
+    #[test]
+    fn esc_while_asked_cancels_and_the_draft_comes_back() {
+        for cancel in [
+            key(KeyCode::Esc),
+            ctrl('c'),
+            ctrl('s'),
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL),
+        ] {
+            let mut app = questioned_app();
+            type_text(&mut app, "bl");
+
+            assert_eq!(app.on_key(cancel), Some(Action::Cancel));
+            assert!(app.question.is_none());
+            assert_eq!(app.input.text(), "half");
+            assert_eq!(*activity(&app), Activity::Cancelling);
+        }
+    }
+
+    #[test]
+    fn exit_while_asked_quits() {
+        let mut app = questioned_app();
+        type_text(&mut app, "/exit");
+
+        assert_eq!(app.on_key(key(KeyCode::Enter)), Some(Action::Quit));
+    }
+
+    #[test]
+    fn up_while_asked_doesnt_recall_an_old_prompt() {
+        let mut app = questioned_app();
+        app.past.push("old prompt".into());
+
+        app.on_key(key(KeyCode::Up));
+
+        assert_eq!(app.input.text(), "");
+    }
+
+    #[test]
+    fn the_turn_ending_while_asked_brings_the_draft_back() {
+        let mut app = questioned_app();
+        type_text(&mut app, "bl");
+
+        app.on_event(END);
+
+        assert!(app.question.is_none());
+        assert_eq!(app.input.text(), "half");
     }
 }

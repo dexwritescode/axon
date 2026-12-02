@@ -201,6 +201,21 @@ pub(crate) async fn prompt_answering(
     text: &str,
     approve: Option<bool>,
 ) -> Vec<Event> {
+    prompt_replying(handle, text, |event| match (event, approve) {
+        (Event::ApprovalRequested { id, .. }, Some(approve)) => {
+            vec![Command::Approval { id: *id, approve }]
+        }
+        _ => vec![],
+    })
+    .await
+}
+
+/// Like `prompt`, sending the commands `reply` gives for each event.
+pub(crate) async fn prompt_replying(
+    handle: &mut SessionHandle,
+    text: &str,
+    mut reply: impl FnMut(&Event) -> Vec<Command>,
+) -> Vec<Event> {
     handle
         .commands
         .send(Command::Prompt { text: text.into() })
@@ -208,9 +223,8 @@ pub(crate) async fn prompt_answering(
         .unwrap();
     let mut events = Vec::new();
     while let Some(event) = handle.events.recv().await {
-        if let (Event::ApprovalRequested { id, .. }, Some(approve)) = (&event, approve) {
-            let answer = Command::Approval { id: *id, approve };
-            handle.commands.send(answer).await.unwrap();
+        for command in reply(&event) {
+            handle.commands.send(command).await.unwrap();
         }
         let done = matches!(event, Event::TurnEnded { .. });
         events.push(event);

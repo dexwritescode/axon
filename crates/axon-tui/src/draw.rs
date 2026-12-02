@@ -79,6 +79,7 @@ fn committed(line: &Committed, width: u16, diff_rows: usize) -> Paragraph<'stati
             return Paragraph::new(lines);
         }
         Committed::Change(Change::RunCommand { command }) => ("  $   ", theme::INPUT, command),
+        Committed::Question(question) => ("  ?   ", theme::AGENT, question),
         Committed::Change(Change::CallTool { tool, args }) => {
             return tool_line("  →   ", theme::INPUT, tool, &preview(args));
         }
@@ -328,6 +329,9 @@ fn activity(turn: &Turn) -> Line<'static> {
         }
         Activity::Running(tool) => format!("Running {tool}… {took} · Esc to cancel"),
         Activity::Approving => format!("Waiting for approval… {took}"),
+        Activity::Answering => {
+            format!("Waiting for your answer… {took} · Enter sends · Esc cancels")
+        }
         Activity::Cooling { until } if turn.elapsed < *until => {
             let left = elapsed(*until - turn.elapsed);
             format!("Cooling down… {left} · Esc to cancel")
@@ -885,5 +889,28 @@ mod tests {
             "  ←   run_command  timed out after 120 s"
         );
         assert_eq!(result("", Exit::Cancelled), "  ←   run_command  cancelled");
+    }
+
+    #[test]
+    fn a_question_shows_in_the_history_and_the_input_takes_the_answer() {
+        let mut app = app("", "");
+        app.turn = Some(busy_turn());
+        let history = app.on_event(axon_protocol::Event::QuestionAsked {
+            id: 1,
+            question: "Which colour?".into(),
+        });
+
+        let screen = render(&app, &history, 70, 12);
+
+        // The history ends right above the activity row, the input is last.
+        let [.., question, _, activity, _, input] = &screen.rows[..] else {
+            panic!("{:?}", screen.rows)
+        };
+        assert_eq!(question, "  ?   Which colour?", "{:?}", screen.rows);
+        assert!(
+            activity.contains("Waiting for your answer") && activity.contains("Enter sends"),
+            "{activity:?}"
+        );
+        assert_eq!(input, ">");
     }
 }

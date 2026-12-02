@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::mcp::Started;
 use crate::store::{Saved, Store, Turn};
-use crate::turn::{Agent, Approval};
+use crate::turn::{Agent, Answer, UserReply};
 
 const COMMAND_BUFFER: usize = 16;
 pub(crate) const EVENT_BUFFER: usize = 64;
@@ -116,13 +116,13 @@ async fn run(
                     }
                 }
             }
-            Command::Cancel | Command::Approval { .. } => {}
+            Command::Cancel | Command::Approval { .. } | Command::Answer { .. } => {}
         }
     }
 }
 
-/// Run a turn while still serving commands: `Cancel` stops it, approvals go
-/// to it, and a second `Prompt` is refused. Its events go to the frontend
+/// Run a turn while still serving commands: `Cancel` stops it, approvals and
+/// answers go to it, and a second `Prompt` is refused. Its events go to the frontend
 /// and into `record`. If the frontend goes away, the turn is cancelled.
 async fn turn(
     agent: &Agent,
@@ -133,9 +133,9 @@ async fn turn(
     record: &mut Turn,
 ) -> Result<StopReason> {
     let cancel = CancellationToken::new();
-    let (approve, mut approvals) = mpsc::unbounded_channel();
+    let (answer, mut answers) = mpsc::unbounded_channel();
     let (turn_events, mut from_turn) = mpsc::channel(EVENT_BUFFER);
-    let mut turn = pin!(agent.turn(history, &turn_events, &mut approvals, last_call, &cancel));
+    let mut turn = pin!(agent.turn(history, &turn_events, &mut answers, last_call, &cancel));
     let mut frontend_open = true;
     loop {
         tokio::select! {
@@ -156,8 +156,11 @@ async fn turn(
             }
             command = commands.recv(), if frontend_open => match command {
                 Some(Command::Cancel) => cancel.cancel(),
-                Some(Command::Approval { id, approve: yes }) => {
-                    let _ = approve.send(Approval { id, approve: yes });
+                Some(Command::Approval { id, approve }) => {
+                    let _ = answer.send(Answer { id, reply: UserReply::Approve(approve) });
+                }
+                Some(Command::Answer { id, answer: text }) => {
+                    let _ = answer.send(Answer { id, reply: UserReply::Text(text) });
                 }
                 Some(Command::Prompt { .. }) => {
                     let message = "a turn is already running".to_string();
