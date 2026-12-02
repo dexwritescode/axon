@@ -124,6 +124,17 @@ pub(crate) fn schemas() -> Vec<ChatCompletionTools> {
                 "required": ["pattern"]
             }),
         ),
+        schema(
+            "ask_user",
+            "Ask the user a question and wait for the answer. Use it only when you can't go on without something only the user knows; ask one short question.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "question": {"type": "string", "description": "The question, as the user will see or hear it"}
+                },
+                "required": ["question"]
+            }),
+        ),
     ]
 }
 
@@ -167,6 +178,8 @@ pub(crate) enum Action {
     Write(Write),
     /// The tool wants to run a command, once the user approves.
     Run(Run),
+    /// `ask_user`: the user is asked `question`.
+    Ask { question: String },
 }
 
 /// Run a tool call inside `cwd`: what it produced, or an error message for the model.
@@ -184,7 +197,17 @@ pub(crate) fn run(cwd: &Path, name: &str, args: &str) -> Result<Action, String> 
         "write_file" => write::write_file(cwd, &args).map(Action::Write),
         "edit_file" => write::edit_file(cwd, &args).map(Action::Write),
         "run_command" => shell::run_command(&args).map(Action::Run),
+        "ask_user" => ask(&args),
         _ => Err(format!("unknown tool: {name}")),
+    }
+}
+
+fn ask(args: &Value) -> Result<Action, String> {
+    match args.get("question").and_then(Value::as_str).map(str::trim) {
+        Some(question) if !question.is_empty() => Ok(Action::Ask {
+            question: question.into(),
+        }),
+        _ => Err("question must be a non-empty string".into()),
     }
 }
 

@@ -189,6 +189,10 @@ async fn step(
                     .ok()?;
                 Some(Vec::new())
             }
+            Some(Action::Reply { id, answer }) => {
+                commands.send(Command::Answer { id, answer }).await.ok()?;
+                Some(Vec::new())
+            }
             Some(Action::Submit(prompt)) => Some(vec![submit(commands, &prompt).await?]),
             None => Some(Vec::new()),
         },

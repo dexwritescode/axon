@@ -17,6 +17,9 @@ pub enum Command {
     Cancel,
     /// Answer the `ApprovalRequested` event for the tool call with this `id`.
     Approval { id: u64, approve: bool },
+    /// Answer the `QuestionAsked` event for the tool call with this `id`;
+    /// `None` when the user gave no answer or the frontend can't ask.
+    Answer { id: u64, answer: Option<String> },
 }
 
 /// Sent by a session to its frontend.
@@ -38,6 +41,10 @@ pub enum Event {
     /// The tool call `id` wants to make `change`; it waits for a
     /// `Command::Approval` with the same `id`, or for `Command::Cancel`.
     ApprovalRequested { id: u64, change: Change },
+    /// The tool call `id` asks the user `question` (the `ask_user` tool); it
+    /// waits for a `Command::Answer` with the same `id`, or for
+    /// `Command::Cancel`.
+    QuestionAsked { id: u64, question: String },
     /// The tool call `id` has finished.
     ToolCallFinished { id: u64, result: ToolResult },
     /// The turn waits up to `secs` seconds (rounded up) before its next
@@ -249,6 +256,13 @@ mod tests {
                 change: Change::RunCommand { command: text() },
             },
             json!({"type": "approval_requested", "id": 1, "change": {"type": "run_command", "command": "hi"}}),
+        );
+        same(
+            Event::QuestionAsked {
+                id: 1,
+                question: text(),
+            },
+            json!({"type": "question_asked", "id": 1, "question": "hi"}),
         );
         same(
             Event::ToolCallFinished {

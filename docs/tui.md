@@ -16,6 +16,7 @@ Run `cargo run --bin axon` from the repo's root folder to start the terminal UI.
 | PageUp/PageDown, mouse wheel | Scroll the history |
 | Ctrl+End | Jump to the bottom of the history |
 | Y / N | Approve or reject a change. While a change waits, other keys only cancel, and typing is ignored |
+| Enter while asked | Send the answer to the model's question; an empty answer is no answer. Ctrl+Enter and Ctrl+S cancel the turn, as during an approval |
 | Esc, Ctrl+C | Cancel the turn |
 | Ctrl+C when idle | Quit |
 
@@ -24,6 +25,10 @@ Run `cargo run --bin axon` from the repo's root folder to start the terminal UI.
 | Command | Action |
 | --- | --- |
 | `/exit` (alias `/quit`) | Quit, even during a turn |
+
+## Questions
+
+The model can ask you something mid-turn (its `ask_user` tool). The question shows in the history as `?` and the input takes the answer: type it and press Enter. Whatever you had typed before is put aside and comes back after. Enter on an empty input tells the model you didn't answer; Esc cancels the turn as usual.
 
 ## Queued prompts
 
