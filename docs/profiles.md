@@ -31,7 +31,7 @@ Every field is optional.
 | `mcp_servers` | MCP servers every session with this profile connects to, by name; see below |
 | `mcp_exclude_scopes` | Scopes whose [MCP servers](mcp.md) this profile's sessions leave out: `"user"`, `"local"` |
 
-The built-in tools are `read_file`, `list_dir`, `grep`, `find`, `write_file`, `edit_file`, `run_command` and `ask_user`. `ask_user` lets the model ask the user a question mid-turn and get the answer back; see [Questions](tui.md#questions) in the TUI. Over ACP the model gets "The user didn't answer." for now, and in evals always.
+The built-in tools are `read_file`, `list_dir`, `grep`, `find`, `write_file`, `edit_file`, `run_command` and `ask_user`. `ask_user` lets the model ask the user a question mid-turn and get the answer back; see [Questions](tui.md#questions) in the TUI. Over ACP it's a form the editor shows ([ACP](acp.md#questions)); in evals the model always gets "The user didn't answer."
 
 ## MCP servers
 
