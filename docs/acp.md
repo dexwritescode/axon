@@ -15,8 +15,15 @@ Zed starts `axon` itself, so install it on your PATH first with `cargo install -
 - `session/new`, `session/prompt` (text only) and `session/cancel`
 - Streamed replies, reasoning and tool calls
 - Approval through `session/request_permission` for file changes (with a diff), commands and MCP tools
+- The model's questions (`ask_user`) through `elicitation/create`, for clients that show forms
 
 A session runs one prompt at a time. A prompt sent while another runs is an error.
+
+## Questions
+
+When the model calls `ask_user`, Axon sends `elicitation/create`: a form scoped to the session and the tool call, with the question as its message and one required text field, `answer`. Accepting it with an answer gives the model that answer; declining, cancelling, an empty answer or an error gives it "The user didn't answer." It waits until the client replies; after `session/cancel` the turn ends without waiting, and the client should close the form.
+
+Only a client that says it can show forms (`clientCapabilities.elicitation.form` in `initialize`) is asked; for any other, the model gets "The user didn't answer." at once. ACP still marks elicitation as unstable.
 
 ## MCP servers
 

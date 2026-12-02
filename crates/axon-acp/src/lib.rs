@@ -3,15 +3,18 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::schema::v1::{
-    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, Diff, InitializeRequest,
-    InitializeResponse, McpCapabilities, McpServer as AcpMcpServer, NewSessionRequest,
-    NewSessionResponse, PermissionOption, PermissionOptionKind, PromptRequest, PromptResponse,
-    RequestPermissionOutcome, RequestPermissionRequest, SessionNotification, SessionUpdate,
-    StopReason as AcpStop, ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate,
+    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, CreateElicitationRequest,
+    Diff, ElicitationAction, ElicitationContentValue, ElicitationFormMode, ElicitationSchema,
+    ElicitationSessionScope, InitializeRequest, InitializeResponse, McpCapabilities,
+    McpServer as AcpMcpServer, NewSessionRequest, NewSessionResponse, PermissionOption,
+    PermissionOptionKind, PromptRequest, PromptResponse, RequestPermissionOutcome,
+    RequestPermissionRequest, SessionNotification, SessionUpdate, StopReason as AcpStop,
+    StringPropertySchema, ToolCall, ToolCallContent, ToolCallId, ToolCallStatus, ToolCallUpdate,
     ToolCallUpdateFields, ToolKind,
 };
 use agent_client_protocol::{Agent, Client, ConnectTo, ConnectionTo, Error, Stdio};
@@ -25,6 +28,8 @@ use tokio::sync::mpsc;
 const ALLOW: &str = "allow";
 /// The permission option that rejects a change.
 const REJECT: &str = "reject";
+/// The one field of the form that asks the user a question.
+const ANSWER: &str = "answer";
 
 /// Why serving ACP stopped.
 #[derive(Debug, thiserror::Error)]
@@ -55,11 +60,17 @@ async fn serve_on(
 ) -> Result<(), Error> {
     let sessions: Sessions = Arc::default();
     let (for_new, for_prompt, for_cancel) = (sessions.clone(), sessions.clone(), sessions);
+    // Whether the client can show a form, so the model's questions reach the user.
+    let forms = Arc::new(AtomicBool::new(false));
+    let for_prompt_forms = forms.clone();
     Agent
         .builder()
         .name("Axon")
         .on_receive_request(
-            async |initialize: InitializeRequest, responder, _connection| {
+            async move |initialize: InitializeRequest, responder, _connection| {
+                let elicitation = &initialize.client_capabilities.elicitation;
+                let can = elicitation.as_ref().is_some_and(|e| e.supports_form());
+                forms.store(can, Ordering::Relaxed);
                 // The client's version if we speak it, else our latest.
                 let version = initialize.protocol_version.min(ProtocolVersion::LATEST);
                 responder.respond(InitializeResponse::new(version).agent_capabilities(
@@ -109,12 +120,14 @@ async fn serve_on(
                 // keeps serving `session/cancel` and permission answers.
                 let sessions = for_prompt.clone();
                 let task_connection = connection.clone();
+                let forms = for_prompt_forms.load(Ordering::Relaxed);
                 connection.spawn(async move {
                     let prompt = Prompt {
                         connection: &task_connection,
                         id: &id,
                         cwd: &cwd,
                         commands: &commands,
+                        forms,
                     };
                     let stop = prompt.run(text, &mut events).await;
                     // After an error the turn may still be running, so its
@@ -157,6 +170,8 @@ struct Prompt<'a> {
     id: &'a str,
     cwd: &'a Path,
     commands: &'a mpsc::Sender<Command>,
+    /// The client can show a form: questions go to the user.
+    forms: bool,
 }
 
 impl Prompt<'_> {
@@ -171,8 +186,14 @@ impl Prompt<'_> {
             .send(Command::Prompt { text })
             .await
             .map_err(|_| ended())?;
+        // An event that came while a question waited, handled next.
+        let mut next = None;
         loop {
-            match events.recv().await.ok_or_else(ended)? {
+            let event = match next.take() {
+                Some(event) => event,
+                None => events.recv().await.ok_or_else(ended)?,
+            };
+            match event {
                 Event::TurnEnded { stop } => return Ok(stop_reason(stop)),
                 Event::TextDelta { text } => self.update(message(text))?,
                 Event::ReasoningDelta { text } => self.update(SessionUpdate::AgentThoughtChunk(
@@ -205,13 +226,25 @@ impl Prompt<'_> {
                         .await
                         .map_err(|_| ended())?;
                 }
-                // Questions over ACP come next (elicitation/create); until
-                // then the model learns the user can't be asked.
-                Event::QuestionAsked { id, .. } => self
-                    .commands
-                    .send(Command::Answer { id, answer: None })
-                    .await
-                    .map_err(|_| ended())?,
+                Event::QuestionAsked { id, question } => {
+                    // The core sends nothing while it waits for the answer,
+                    // unless the turn was cancelled: then the form is left
+                    // to the client and the turn's end is relayed.
+                    let answer = match self.forms {
+                        true => tokio::select! {
+                            answer = self.question(id, question) => answer,
+                            event = events.recv() => {
+                                next = Some(event.ok_or_else(ended)?);
+                                continue;
+                            }
+                        },
+                        false => None,
+                    };
+                    self.commands
+                        .send(Command::Answer { id, answer })
+                        .await
+                        .map_err(|_| ended())?;
+                }
                 Event::ContextLimit { .. }
                 | Event::History { .. }
                 | Event::ToolCallStreaming { .. }
@@ -262,6 +295,34 @@ impl Prompt<'_> {
                 RequestPermissionOutcome::Selected(selected) if selected.option_id.to_string() == ALLOW
             ),
             Err(_) => false,
+        }
+    }
+}
+
+impl Prompt<'_> {
+    /// Ask the user `question` for tool call `id` with a one-field form
+    /// (`elicitation/create`): their answer, or `None` when they declined,
+    /// cancelled, left it empty, or the request failed. Like a permission
+    /// request, this waits until the client answers.
+    async fn question(&self, id: u64, question: String) -> Option<String> {
+        let scope = ElicitationSessionScope::new(self.id.to_string())
+            .tool_call_id(ToolCallId::from(id.to_string()));
+        let field = StringPropertySchema::new().title("Answer".to_string());
+        let schema = ElicitationSchema::new().property(ANSWER, field, true);
+        let request =
+            CreateElicitationRequest::new(ElicitationFormMode::new(scope, schema), question);
+        let response = self
+            .connection
+            .send_request(request)
+            .block_task()
+            .await
+            .ok()?;
+        let ElicitationAction::Accept(accepted) = response.action else {
+            return None;
+        };
+        match accepted.content?.remove(ANSWER)? {
+            ElicitationContentValue::String(answer) if !answer.trim().is_empty() => Some(answer),
+            _ => None,
         }
     }
 }
@@ -400,10 +461,13 @@ mod tests {
     use agent_client_protocol::Channel;
     use agent_client_protocol::schema::ProtocolVersion;
     use agent_client_protocol::schema::v1::{
+        ClientCapabilities, CreateElicitationResponse, ElicitationAcceptAction,
+        ElicitationCapabilities, ElicitationFormCapabilities, ElicitationMode, ElicitationScope,
         EnvVariable, HttpHeader, McpServerHttp, McpServerSse, McpServerStdio,
         RequestPermissionResponse, SelectedPermissionOutcome, TextContent,
     };
     use axon_protocol::{SessionError, SessionHandle};
+    use std::collections::BTreeMap;
     use std::path::PathBuf;
     use std::time::Duration;
     use tokio::sync::oneshot;
@@ -470,6 +534,8 @@ mod tests {
         connection: ConnectionTo<Agent>,
         updates: mpsc::UnboundedReceiver<SessionUpdate>,
         asked: mpsc::UnboundedReceiver<RequestPermissionRequest>,
+        /// The questions the client was sent (`elicitation/create`).
+        questioned: mpsc::UnboundedReceiver<CreateElicitationRequest>,
         session: String,
         core: Core,
         stub: Arc<Stub>,
@@ -485,12 +551,36 @@ mod tests {
         Fail,
     }
 
+    /// How the test client answers a question; a client started without
+    /// one doesn't say it can show forms.
+    #[derive(Clone)]
+    enum Reply {
+        /// Accept with this content.
+        Accept(BTreeMap<String, ElicitationContentValue>),
+        Decline,
+        Cancel,
+        /// Answer with a JSON-RPC error.
+        Fail,
+        /// Never answer.
+        Hang,
+    }
+
+    fn accept(answer: &str) -> Reply {
+        Reply::Accept(BTreeMap::from([(ANSWER.to_string(), answer.into())]))
+    }
+
     async fn start(answer: Answer) -> Test {
+        start_with(answer, None).await
+    }
+
+    async fn start_with(answer: Answer, reply: Option<Reply>) -> Test {
         let stub = Arc::new(Stub::default());
         let (agent_end, client_end) = Channel::duplex();
         tokio::spawn(serve_on(stub.clone(), agent_end));
         let (update_tx, updates) = mpsc::unbounded_channel();
         let (ask_tx, asked) = mpsc::unbounded_channel();
+        let (question_tx, questioned) = mpsc::unbounded_channel();
+        let forms = reply.is_some();
         let (connected, connection) = oneshot::channel();
         tokio::spawn(
             Client
@@ -521,14 +611,48 @@ mod tests {
                     },
                     agent_client_protocol::on_receive_request!(),
                 )
+                .on_receive_request(
+                    async move |request: CreateElicitationRequest, responder, connection| {
+                        let _ = question_tx.send(request);
+                        let action = match reply.clone().expect("asked without forms") {
+                            Reply::Accept(content) => ElicitationAction::Accept(
+                                ElicitationAcceptAction::new().content(content),
+                            ),
+                            Reply::Decline => ElicitationAction::Decline,
+                            Reply::Cancel => ElicitationAction::Cancel,
+                            Reply::Fail => {
+                                return responder.respond_with_error(Error::internal_error());
+                            }
+                            // Kept open off the dispatch loop, as a client
+                            // showing a form would.
+                            Reply::Hang => {
+                                return connection.spawn(async move {
+                                    let _open = responder;
+                                    std::future::pending::<()>().await;
+                                    Ok(())
+                                });
+                            }
+                        };
+                        responder.respond(CreateElicitationResponse::new(action))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
                 .connect_with(client_end, async move |connection| {
                     let _ = connected.send(connection);
                     std::future::pending::<Result<(), Error>>().await
                 }),
         );
         let connection = connection.await.unwrap();
+        let mut capabilities = ClientCapabilities::new();
+        if forms {
+            capabilities = capabilities.elicitation(
+                ElicitationCapabilities::new().form(ElicitationFormCapabilities::new()),
+            );
+        }
         connection
-            .send_request(InitializeRequest::new(ProtocolVersion::V1))
+            .send_request(
+                InitializeRequest::new(ProtocolVersion::V1).client_capabilities(capabilities),
+            )
             .block_task()
             .await
             .unwrap();
@@ -544,6 +668,7 @@ mod tests {
             connection,
             updates,
             asked,
+            questioned,
             session,
             core,
             stub,
@@ -1011,5 +1136,124 @@ mod tests {
         assert_eq!(error.data, Some("the session ended".into()));
         let next = response(test.prompt(&["again"])).await.unwrap_err();
         assert_eq!(next.code, Error::session_not_found("s1").code);
+    }
+
+    /// Run a turn whose one tool call asks "Which colour?" of a client that
+    /// answers with `reply` (`None`: a client without forms); returns the
+    /// answer the core got and the question the client saw, if any.
+    async fn question(reply: Option<Reply>) -> (Option<String>, Option<CreateElicitationRequest>) {
+        let mut test = start_with(Answer::Allow, reply).await;
+        let pending = test.prompt(&["ask"]);
+        test.core.next().await;
+        test.core
+            .send(Event::QuestionAsked {
+                id: 4,
+                question: "Which colour?".into(),
+            })
+            .await;
+        let Command::Answer { id, answer } = test.core.next().await else {
+            panic!("expected an answer");
+        };
+        assert_eq!(id, 4);
+        test.core
+            .send(Event::TurnEnded {
+                stop: StopReason::EndTurn,
+            })
+            .await;
+        response(pending).await.unwrap();
+        (answer, test.questioned.try_recv().ok())
+    }
+
+    #[tokio::test]
+    async fn a_question_asks_the_client_with_a_one_field_form() {
+        let (answer, asked) = question(Some(accept("blue"))).await;
+
+        assert_eq!(answer.as_deref(), Some("blue"));
+        let asked = asked.unwrap();
+        assert_eq!(asked.message, "Which colour?");
+        let ElicitationMode::Form(form) = &asked.mode else {
+            panic!("not a form: {asked:?}");
+        };
+        let ElicitationScope::Session(scope) = &form.scope else {
+            panic!("not session scoped: {form:?}");
+        };
+        assert_eq!(scope.session_id.to_string(), "s1");
+        assert_eq!(
+            scope
+                .tool_call_id
+                .as_ref()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("4")
+        );
+        let schema = serde_json::to_value(&form.requested_schema).unwrap();
+        assert_eq!(schema["required"], serde_json::json!([ANSWER]));
+        assert_eq!(schema["properties"][ANSWER]["type"], "string");
+    }
+
+    #[tokio::test]
+    async fn a_declined_cancelled_failed_empty_or_odd_reply_is_no_answer() {
+        let odd = Reply::Accept(BTreeMap::from([(ANSWER.to_string(), 7i64.into())]));
+        let other_field = Reply::Accept(BTreeMap::from([("x".to_string(), "blue".into())]));
+        for reply in [
+            Reply::Decline,
+            Reply::Cancel,
+            Reply::Fail,
+            accept("  "),
+            odd,
+            other_field,
+        ] {
+            let (answer, asked) = question(Some(reply)).await;
+            assert_eq!(answer, None);
+            assert!(asked.is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_without_forms_isnt_asked() {
+        let (answer, asked) = question(None).await;
+
+        assert_eq!(answer, None);
+        assert!(asked.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_turn_cancelled_while_the_form_is_open_ends_without_its_answer() {
+        let mut test = start_with(Answer::Allow, Some(Reply::Hang)).await;
+        let pending = test.prompt(&["ask"]);
+        test.core.next().await;
+        test.core
+            .send(Event::QuestionAsked {
+                id: 4,
+                question: "Which colour?".into(),
+            })
+            .await;
+        // The client cancels but leaves its form open.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while test.questioned.try_recv().is_err() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the form was sent");
+        test.connection
+            .send_notification(CancelNotification::new(test.session.clone()))
+            .unwrap();
+        assert!(matches!(test.core.next().await, Command::Cancel));
+        test.core
+            .send(finished_event(4, ToolResult::Rejected))
+            .await;
+        test.core
+            .send(Event::TurnEnded {
+                stop: StopReason::Cancelled,
+            })
+            .await;
+
+        let response = response(pending).await.unwrap();
+        assert_eq!(response.stop_reason, AcpStop::Cancelled);
+    }
+
+    fn finished_event(id: u64, result: ToolResult) -> Event {
+        Event::ToolCallFinished { id, result }
     }
 }
