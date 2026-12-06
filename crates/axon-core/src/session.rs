@@ -101,7 +101,8 @@ async fn run(
             Command::Prompt { text } => {
                 let mut record = Turn::new(text.clone());
                 let before = history.len();
-                let input = with_notices(std::mem::take(&mut notices), text);
+                let told = std::mem::take(&mut notices);
+                let input = with_notices(&told, text);
                 history.push(ChatCompletionRequestMessage::User(input.into()));
                 let result = turn(
                     &agent,
@@ -116,7 +117,10 @@ async fn run(
                 let stop = match result {
                     Ok(stop) => stop,
                     Err(e) => {
+                        // The prompt's message goes, and with it the notices:
+                        // keep them for the next prompt.
                         history.truncate(before);
+                        notices = told;
                         ending.push(Event::Error {
                             message: format!("{e:#}"),
                         });
@@ -145,7 +149,7 @@ async fn run(
 
 /// The user message for prompt `text`: the notices of background commands
 /// that ended first, then the prompt.
-fn with_notices(notices: Vec<String>, text: String) -> String {
+fn with_notices(notices: &[String], text: String) -> String {
     if notices.is_empty() {
         return text;
     }

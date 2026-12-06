@@ -1345,6 +1345,36 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn a_turn_that_fails_keeps_the_notice_for_the_next_prompt() {
+        let (server, _dir, mut handle) = session_with_notes(25).await;
+        let args = r#"{"command":"echo built","background":true}"#;
+        respond(&server, tool_calls(&[("c1", "run_command", args)])).await;
+        respond(&server, reply(&["On it."])).await;
+        prompt_answering(&mut handle, "build", Some(true)).await;
+        assert!(matches!(
+            next_event(&mut handle).await,
+            Event::CommandFinished { .. }
+        ));
+
+        respond(&server, client_error()).await;
+        let events = prompt(&mut handle, "and?").await;
+        assert!(matches!(events[0], Event::Error { .. }), "{events:?}");
+
+        respond(&server, reply(&["Built."])).await;
+        prompt(&mut handle, "and now?").await;
+        let sent = &sent_messages(&server).await[3];
+        let last = sent.as_array().unwrap().last().unwrap()["content"].clone();
+        assert!(
+            last.as_str()
+                .unwrap()
+                .starts_with("[Background command 1 (`echo built`) exited with code 0"),
+            "{last}"
+        );
+        assert!(last.as_str().unwrap().ends_with("\n\nand now?"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn a_background_command_that_ends_during_a_turn_is_reported_after_it() {
         let (server, _dir, mut handle) = session_with_notes(25).await;
         let args = r#"{"command":"echo quick","background":true}"#;

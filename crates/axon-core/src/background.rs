@@ -1,6 +1,7 @@
 //! Commands running in the background: started by a turn, they run on after
 //! it, until they exit or the session ends.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -168,20 +169,26 @@ impl Background {
         };
         let log = command.log.lock().expect("log lock");
         let lines = log.lines(from);
-        let (start, end) = (lines.first, lines.first + lines.text.len());
+        let start = lines.first;
         let range = if lines.text.is_empty() {
             format!("no output from line {start}")
         } else {
-            format!("lines {start}-{} of {}", end - 1, log.count())
+            let last = start + lines.text.len() - 1;
+            format!("lines {start}-{last} of {}", log.count())
         };
         let dropped = match log.first {
             1 => String::new(),
             first => format!(", lines before {first} were dropped (over 1 MB)"),
         };
-        let text = shorten(&lines.text.join("\n"));
+        let unended = match lines.unended {
+            true => " (the last line hasn't ended)",
+            false => "",
+        };
+        let next = lines.next();
         Ok(format!(
-            "`{}`: {state}; {range}{dropped}. Next, from {end}.\n{text}",
-            command.command
+            "`{}`: {state}; {range}{dropped}{unended}. Next, from {next}.\n{}",
+            command.command,
+            shorten(start, &lines.text)
         ))
     }
 
@@ -219,7 +226,16 @@ impl Default for Log {
 struct Lines<'a> {
     /// The number of `text[0]`.
     first: usize,
-    text: Vec<&'a str>,
+    text: Vec<Cow<'a, str>>,
+    /// The last line hasn't ended yet, so it may still grow.
+    unended: bool,
+}
+
+impl Lines<'_> {
+    /// The line to read from next: the unended one again, since it may grow.
+    fn next(&self) -> usize {
+        self.first + self.text.len() - usize::from(self.unended)
+    }
 }
 
 impl Sink for Log {
@@ -233,9 +249,13 @@ impl Sink for Log {
             rest = &rest[end + 1..];
         }
         self.partial.extend_from_slice(rest);
-        // A line that never ends is cut, so it can't grow without bound.
+        // A line that never ends is cut, so it can't grow without bound;
+        // not inside a char.
         if self.partial.len() > KEEP_BYTES {
-            let over = self.partial.len() - KEEP_BYTES;
+            let mut over = self.partial.len() - KEEP_BYTES;
+            while self.partial.get(over).is_some_and(|b| b & 0xC0 == 0x80) {
+                over += 1;
+            }
             self.partial.drain(..over);
         }
         while self.bytes + self.partial.len() > KEEP_BYTES {
@@ -259,21 +279,26 @@ impl Log {
     fn lines(&self, from: Option<usize>) -> Lines<'_> {
         let first = self.first;
         let from = from.unwrap_or(first).max(first);
-        let partial = (!self.partial.is_empty()).then(|| {
-            // Valid UTF-8 up to a char cut off at the end; the rest comes later.
-            match std::str::from_utf8(&self.partial) {
-                Ok(text) => text,
-                Err(e) => std::str::from_utf8(&self.partial[..e.valid_up_to()]).unwrap_or(""),
-            }
-        });
-        let text = self
+        // A char cut off at the end is left for when the rest of it comes.
+        let partial = match std::str::from_utf8(&self.partial) {
+            Err(e) if e.error_len().is_none() => &self.partial[..e.valid_up_to()],
+            _ => &self.partial[..],
+        };
+        let unended = !self.partial.is_empty();
+        let partial = unended.then(|| String::from_utf8_lossy(partial));
+        let text: Vec<_> = self
             .lines
             .iter()
-            .map(String::as_str)
+            .map(|line| Cow::Borrowed(line.as_str()))
             .chain(partial)
             .skip(from - first)
             .collect();
-        Lines { first: from, text }
+        let unended = unended && !text.is_empty();
+        Lines {
+            first: from,
+            text,
+            unended,
+        }
     }
 
     /// The last `n` lines, as one text.
@@ -283,15 +308,37 @@ impl Log {
     }
 }
 
-/// `text`, or its first and last bytes when long.
-fn shorten(text: &str) -> String {
+/// `lines`, numbered from `first`, as one text; when long, its first and
+/// last lines, saying which lines were cut. A line too long for that is cut
+/// by bytes.
+fn shorten(first: usize, lines: &[Cow<str>]) -> String {
+    let text = lines.join("\n");
     if text.len() <= SHOW_HEAD_BYTES + SHOW_TAIL_BYTES {
-        return text.to_string();
+        return text;
     }
-    let head = keep_start(text, SHOW_HEAD_BYTES);
-    let tail = keep_end(text, SHOW_TAIL_BYTES);
-    let cut = text.len() - head.len() - tail.len();
-    format!("{head}\n[… {cut} bytes cut; use from to read further …]\n{tail}")
+    let fits = |budget: usize, lines: &mut dyn Iterator<Item = &Cow<str>>| {
+        let mut used = 0;
+        lines
+            .take_while(|line| {
+                used += line.len() + 1;
+                used <= budget
+            })
+            .count()
+    };
+    let head = fits(SHOW_HEAD_BYTES, &mut lines.iter());
+    let tail = fits(SHOW_TAIL_BYTES, &mut lines.iter().rev());
+    if head == 0 || tail == 0 {
+        let head = keep_start(&text, SHOW_HEAD_BYTES);
+        let tail = keep_end(&text, SHOW_TAIL_BYTES);
+        let cut = text.len() - head.len() - tail.len();
+        return format!("{head}\n[… {cut} bytes cut …]\n{tail}");
+    }
+    let (cut_from, cut_to) = (first + head, first + lines.len() - tail - 1);
+    format!(
+        "{}\n[… lines {cut_from}-{cut_to} cut; read them with from …]\n{}",
+        lines[..head].join("\n"),
+        lines[lines.len() - tail..].join("\n"),
+    )
 }
 
 /// At most the first `max` bytes of `text`, ending on a char boundary.
@@ -366,6 +413,7 @@ mod tests {
         let log = log(&["one\ntw", "o\nthr"]);
 
         assert_eq!(log.lines(None).text, ["one", "two", "thr"]);
+        assert!(log.lines(None).unended);
         assert_eq!(log.lines(Some(2)).text, ["two", "thr"]);
         assert_eq!(log.lines(Some(2)).first, 2);
         assert!(log.lines(Some(9)).text.is_empty());
@@ -407,19 +455,59 @@ mod tests {
     }
 
     #[test]
-    fn long_text_keeps_its_start_and_end() {
-        let text = format!(
+    fn many_lines_keep_the_first_and_last_saying_which_were_cut() {
+        let line = "x".repeat(1023);
+        let lines: Vec<Cow<str>> = (0..40).map(|_| Cow::from(line.as_str())).collect();
+
+        let shown = shorten(5, &lines);
+
+        // 8 lines fit in the head, 24 in the tail: lines 13 to 20 are cut.
+        assert!(
+            shown.contains("\n[… lines 13-20 cut; read them with from …]\n"),
+            "{}",
+            &shown[..100]
+        );
+        assert_eq!(shown.matches(line.as_str()).count(), 32);
+    }
+
+    #[test]
+    fn one_huge_line_is_cut_by_bytes() {
+        let line = format!(
             "{}{}{}",
             "h".repeat(SHOW_HEAD_BYTES),
             "x".repeat(10),
             "t".repeat(SHOW_TAIL_BYTES)
         );
 
-        let shown = shorten(&text);
+        let shown = shorten(1, &[Cow::from(line.as_str())]);
 
         assert!(shown.starts_with(&"h".repeat(SHOW_HEAD_BYTES)));
-        assert!(shown.contains("[… 10 bytes cut; use from to read further …]"));
+        assert!(shown.contains("\n[… 10 bytes cut …]\n"));
         assert!(shown.ends_with(&"t".repeat(SHOW_TAIL_BYTES)));
+    }
+
+    #[test]
+    fn an_unended_line_is_read_again_next_time() {
+        let mut log = log(&["one\nCompil"]);
+        let lines = log.lines(None);
+        assert_eq!((lines.unended, lines.next()), (true, 2));
+
+        log.push(b"ing foo\n");
+        let lines = log.lines(Some(2));
+        assert_eq!(lines.text, ["Compiling foo"]);
+        assert_eq!((lines.unended, lines.next()), (false, 3));
+    }
+
+    #[test]
+    fn an_unended_line_cut_inside_a_char_or_with_a_bad_byte_still_shows() {
+        let mut log = Log::default();
+        log.push(b"x");
+        log.push(&"█".repeat(KEEP_BYTES / 3 + 1).into_bytes());
+        assert!(log.lines(None).text[0].starts_with('█'));
+
+        let mut bad = Log::default();
+        bad.push(b"ok \xff then more");
+        assert_eq!(bad.lines(None).text, ["ok \u{fffd} then more"]);
     }
 
     #[test]
@@ -444,7 +532,9 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(150)).await;
         let running = background.output(id, None).unwrap();
         assert!(
-            running.starts_with("`echo one; sleep 0.3; echo two; exit 3`: running for 0s; lines 1-1 of 1. Next, from 2.\none"),
+            running.starts_with(
+                "`echo one; sleep 0.3; echo two; exit 3`: running for 0s; lines 1-1 of 1. Next, from 2.\none"
+            ),
             "{running}"
         );
         assert!(background.finished(id).is_none());
