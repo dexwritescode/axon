@@ -49,12 +49,18 @@ enum Kind {
     Message {
         message: ChatCompletionRequestMessage,
     },
+    /// The history so far was replaced by this summary of it.
+    Compacted {
+        summary: String,
+    },
 }
 
 /// One turn, kept until it ends and then written at once.
 #[derive(Debug, Default)]
 pub(crate) struct Turn {
     prompt: String,
+    /// The summary that replaced the history before this turn.
+    pub(crate) compacted: Option<String>,
     events: Vec<Event>,
     pub(crate) messages: Vec<ChatCompletionRequestMessage>,
 }
@@ -182,6 +188,10 @@ impl Store {
                 cwd: self.cwd.clone(),
                 model: self.model.clone(),
             });
+        }
+        // Before the prompt: a turn cut off mid-write keeps it.
+        if let Some(summary) = turn.compacted {
+            kinds.push(Kind::Compacted { summary });
         }
         kinds.push(Kind::Prompt { text: turn.prompt });
         kinds.extend(
@@ -389,6 +399,7 @@ fn read(text: &str, path: &Path) -> Result<Read> {
                 saved.past.push(Past::Event(event));
             }
             Kind::Message { message } => saved.history.push(message),
+            Kind::Compacted { summary } => saved.history = crate::compact::history(&summary),
         }
         last = Some(entry.id);
     }

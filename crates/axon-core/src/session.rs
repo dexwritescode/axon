@@ -104,8 +104,9 @@ async fn run(
                 let told = std::mem::take(&mut notices);
                 let input = with_notices(&told, text);
                 history.push(ChatCompletionRequestMessage::User(input.into()));
-                let result = turn(
+                let (result, compacted) = turn(
                     &agent,
+                    tokens,
                     &mut history,
                     &mut last_call,
                     &mut commands,
@@ -113,6 +114,9 @@ async fn run(
                     &mut record,
                 )
                 .await;
+                // Compacted, the history is the summary pair, then the prompt.
+                let before = if compacted.is_some() { 2 } else { before };
+                record.compacted = compacted;
                 let mut ending = Vec::new();
                 let stop = match result {
                     Ok(stop) => stop,
@@ -162,18 +166,30 @@ fn with_notices(notices: &[String], text: String) -> String {
 /// Run a turn while still serving commands: `Cancel` stops it, approvals and
 /// answers go to it, and a second `Prompt` is refused. Its events go to the frontend
 /// and into `record`. If the frontend goes away, the turn is cancelled.
+/// First, a history near the context `limit` is compacted; the summary
+/// comes back with how the turn ended.
 async fn turn(
     agent: &Agent,
+    limit: Option<u64>,
     history: &mut Vec<ChatCompletionRequestMessage>,
     last_call: &mut u64,
     commands: &mut mpsc::Receiver<Command>,
     events: &mpsc::Sender<Event>,
     record: &mut Turn,
-) -> Result<StopReason> {
+) -> (Result<StopReason>, Option<String>) {
     let cancel = CancellationToken::new();
     let (answer, mut answers) = mpsc::unbounded_channel();
     let (turn_events, mut from_turn) = mpsc::channel(EVENT_BUFFER);
-    let mut turn = pin!(agent.turn(history, &turn_events, &mut answers, last_call, &cancel));
+    let mut turn = pin!(async {
+        let compacted = match agent.compact(history, limit, &turn_events, &cancel).await {
+            Ok(compacted) => compacted,
+            Err(e) => return (Err(e), None),
+        };
+        let stop = agent
+            .turn(history, &turn_events, &mut answers, last_call, &cancel)
+            .await;
+        (stop, compacted)
+    });
     let mut frontend_open = true;
     loop {
         tokio::select! {
@@ -218,8 +234,8 @@ mod tests {
     use super::*;
     use crate::store::Store;
     use crate::test_support::{
-        agent, client_error, delta, end, prompt, reply, respond, sent_messages, spawn_saving,
-        spawn_started,
+        agent, client_error, delta, end, prompt, reply, reply_using, respond, sent_messages,
+        spawn_limited, spawn_saving, spawn_started, tool_calls,
     };
     use axon_protocol::{Past, Resume};
     use serde_json::json;
@@ -372,6 +388,208 @@ mod tests {
         assert_eq!(
             prompt(&mut handle, "hi").await,
             [delta("ok"), end(StopReason::EndTurn)]
+        );
+    }
+
+    /// The summary request: the history, then the instruction, no tools.
+    fn is_summary_request(request: &serde_json::Value) -> bool {
+        let messages = request["messages"].as_array().unwrap();
+        let last = messages.last().unwrap()["content"]
+            .as_str()
+            .unwrap_or_default();
+        last.starts_with("Summarize this conversation") && request.get("tools").is_none()
+    }
+
+    async fn requests(server: &MockServer) -> Vec<serde_json::Value> {
+        let requests = server.received_requests().await.unwrap();
+        requests.iter().map(|r| r.body_json().unwrap()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_history_near_the_limit_is_replaced_by_its_summary_before_the_prompt() {
+        let server = MockServer::start().await;
+        respond(&server, reply_using(&["Buy milk."], 800)).await;
+        respond(&server, reply(&["The user keeps a shopping list: milk."])).await;
+        respond(&server, reply(&["Milk."])).await;
+        let root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path(), cwd.path(), "test-model");
+        let mut handle = spawn_limited(agent(&server, cwd.path()), 1000, store, ()).await;
+
+        prompt(&mut handle, "what do I need?").await;
+        let events = prompt(&mut handle, "remind me").await;
+
+        let after = match events[0] {
+            Event::Compacted { before: 800, after } => after,
+            ref other => panic!("not compacted first: {other:?}"),
+        };
+        // Estimated, with the system prompt and the tools.
+        assert!(after > 0, "{after}");
+        assert_eq!(events[1..], [delta("Milk."), end(StopReason::EndTurn)]);
+        let sent = requests(&server).await;
+        assert_eq!(sent.len(), 3);
+        assert!(is_summary_request(&sent[1]));
+        assert_eq!(
+            sent[1]["messages"].as_array().unwrap()[1..3],
+            *json!([
+                {"role": "user", "content": "what do I need?"},
+                {"role": "assistant", "content": "Buy milk."},
+            ])
+            .as_array()
+            .unwrap()
+        );
+        assert_eq!(
+            sent_messages(&server).await[2],
+            json!([
+                {"role": "user", "content": "[Summary of the conversation so far]\n\
+                    The user keeps a shopping list: milk."},
+                {"role": "assistant", "content": "Ok."},
+                {"role": "user", "content": "remind me"},
+            ])
+        );
+
+        // Saved: a resumed session starts from the summary.
+        drop(handle.commands);
+        while handle.events.recv().await.is_some() {}
+        let (_, saved) = open(root.path(), cwd.path());
+        let mut expected = sent_messages(&server).await[2].as_array().unwrap().clone();
+        expected.push(json!({"role": "assistant", "content": "Milk."}));
+        assert_eq!(
+            serde_json::to_value(&saved.history).unwrap(),
+            json!(expected)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_history_under_three_quarters_of_the_limit_or_with_no_limit_is_kept() {
+        let server = MockServer::start().await;
+        respond(&server, reply_using(&["Buy milk."], 750)).await;
+        respond(&server, reply(&["Milk."])).await;
+        let root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path(), cwd.path(), "test-model");
+        let mut handle = spawn_limited(agent(&server, cwd.path()), 1000, store, ()).await;
+        prompt(&mut handle, "what do I need?").await;
+        prompt(&mut handle, "remind me").await;
+
+        let other = MockServer::start().await;
+        respond(&other, reply_using(&["Buy milk."], 100_000)).await;
+        respond(&other, reply(&["Milk."])).await;
+        let mut unlimited = session(&other).await;
+        prompt(&mut unlimited, "what do I need?").await;
+        prompt(&mut unlimited, "remind me").await;
+
+        for server in [&server, &other] {
+            let sent = requests(server).await;
+            assert_eq!(sent.len(), 2);
+            assert!(!sent.iter().any(is_summary_request));
+        }
+    }
+
+    #[tokio::test]
+    async fn without_usage_the_size_is_estimated_from_the_history() {
+        let server = MockServer::start().await;
+        respond(&server, reply(&["Ok."])).await;
+        respond(&server, reply(&["Summary."])).await;
+        respond(&server, reply(&["Done."])).await;
+        let root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path(), cwd.path(), "test-model");
+        // The system prompt alone is over 75 of 100 tokens.
+        let mut handle = spawn_limited(agent(&server, cwd.path()), 100, store, ()).await;
+
+        prompt(&mut handle, &"note this ".repeat(30)).await;
+        let events = prompt(&mut handle, "go on").await;
+
+        assert!(matches!(events[0], Event::Compacted { .. }), "{events:?}");
+        assert!(is_summary_request(&requests(&server).await[1]));
+    }
+
+    #[tokio::test]
+    async fn messages_added_after_the_last_measured_request_count_too() {
+        let server = MockServer::start().await;
+        let call = tool_calls(&[("c1", "read_file", r#"{"path":"notes.txt"}"#)]);
+        respond(&server, call).await;
+        respond(&server, reply(&["Summary."])).await;
+        respond(&server, reply(&["Done."])).await;
+        let root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        std::fs::write(
+            cwd.path().join("notes.txt"),
+            "a long line of notes\n".repeat(400),
+        )
+        .unwrap();
+        let mut agent = agent(&server, cwd.path());
+        // The turn ends after the tool, with no request measuring its output.
+        agent.max_requests = 1;
+        *agent.used.lock().unwrap() = Some(crate::turn::Used {
+            tokens: 10,
+            messages: 0,
+        });
+        let store = Store::new(root.path(), cwd.path(), "test-model");
+        // 10 measured is far under 75 %; with the notes read, over it.
+        let mut handle = spawn_limited(agent, 3000, store, ()).await;
+
+        prompt(&mut handle, "read my notes").await;
+        let events = prompt(&mut handle, "go on").await;
+
+        assert!(matches!(events[0], Event::Compacted { .. }), "{events:?}");
+    }
+
+    #[tokio::test]
+    async fn a_summary_cut_off_at_the_token_limit_is_not_used() {
+        let server = MockServer::start().await;
+        respond(&server, reply_using(&["Buy milk."], 900)).await;
+        let cut = crate::test_support::chunk(json!({"content": "The user"}), Some("length"));
+        respond(&server, crate::test_support::sse(&[cut])).await;
+        respond(&server, reply(&["Milk."])).await;
+        let root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path(), cwd.path(), "test-model");
+        let mut handle = spawn_limited(agent(&server, cwd.path()), 1000, store, ()).await;
+        prompt(&mut handle, "what do I need?").await;
+
+        let events = prompt(&mut handle, "remind me").await;
+
+        let Event::Error { message } = &events[0] else {
+            panic!("no error first: {events:?}");
+        };
+        assert!(
+            message.ends_with("the summary was cut off at the token limit"),
+            "{message}"
+        );
+        assert_eq!(sent_messages(&server).await[2].as_array().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_failed_summary_is_reported_and_the_history_kept() {
+        let server = MockServer::start().await;
+        respond(&server, reply_using(&["Buy milk."], 900)).await;
+        respond(&server, client_error()).await;
+        respond(&server, reply(&["Milk."])).await;
+        let root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path(), cwd.path(), "test-model");
+        let mut handle = spawn_limited(agent(&server, cwd.path()), 1000, store, ()).await;
+        prompt(&mut handle, "what do I need?").await;
+
+        let events = prompt(&mut handle, "remind me").await;
+
+        let Event::Error { message } = &events[0] else {
+            panic!("no error first: {events:?}");
+        };
+        assert!(
+            message.starts_with("could not compact the conversation"),
+            "{message}"
+        );
+        assert_eq!(events[1..], [delta("Milk."), end(StopReason::EndTurn)]);
+        assert_eq!(
+            sent_messages(&server).await[2],
+            json!([
+                {"role": "user", "content": "what do I need?"},
+                {"role": "assistant", "content": "Buy milk."},
+                {"role": "user", "content": "remind me"},
+            ])
         );
     }
 

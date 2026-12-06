@@ -28,6 +28,9 @@ pub enum Command {
 pub enum Event {
     /// The model's context size in tokens, as the server reports it; None when it doesn't. Always the session's first event.
     ContextLimit { tokens: Option<u64> },
+    /// The history was replaced by the model's summary of it, before the
+    /// turn: about `before` tokens, then `after` (estimated).
+    Compacted { before: u64, after: u64 },
     /// A piece of the model's reply, in order.
     TextDelta { text: String },
     /// A piece of the model's reasoning before it replies; not part of the reply.
@@ -246,6 +249,13 @@ mod tests {
         same(
             Event::ContextLimit { tokens: Some(8) },
             json!({"type": "context_limit", "tokens": 8}),
+        );
+        same(
+            Event::Compacted {
+                before: 6000,
+                after: 400,
+            },
+            json!({"type": "compacted", "before": 6000, "after": 400}),
         );
         same(
             Event::TextDelta { text: text() },

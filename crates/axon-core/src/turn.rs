@@ -62,6 +62,18 @@ pub(crate) struct Agent {
     pub(crate) seen: Mutex<HashMap<PathBuf, u64>>,
     /// Commands started in the background, running on across turns.
     pub(crate) background: Background,
+    /// The last request's size, as the server measured it; None before one
+    /// does, or after compaction.
+    pub(crate) used: Mutex<Option<Used>>,
+}
+
+/// A request's size in tokens, its prompt and reply, as the server measured
+/// it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Used {
+    pub(crate) tokens: u64,
+    /// The history messages it covers: those it sent, and the reply.
+    pub(crate) messages: usize,
 }
 
 impl Agent {
@@ -104,7 +116,8 @@ impl Agent {
                 .chain(history.iter().cloned())
                 .collect();
             let began = Instant::now();
-            let reply = self.stream_reply(messages, events, cancel).await?;
+            let sent = history.len();
+            let reply = self.stream_reply(messages, sent, events, cancel).await?;
             took = Some(began.elapsed());
             if reply.cancelled || reply.truncated {
                 // Even when empty, so the next prompt doesn't follow a user message.
@@ -193,6 +206,7 @@ impl Agent {
     async fn stream_reply(
         &self,
         messages: Vec<ChatCompletionRequestMessage>,
+        sent: usize,
         events: &mpsc::Sender<Event>,
         cancel: &CancellationToken,
     ) -> Result<Reply> {
@@ -236,6 +250,13 @@ impl Agent {
                     }
                 }
                 Delta::Truncated => reply.truncated = true,
+                Delta::Usage(tokens) => {
+                    let used = Used {
+                        tokens,
+                        messages: sent + 1,
+                    };
+                    *self.used.lock().expect("used lock") = Some(used);
+                }
             }
         }
         reply.calls = calls.finish();

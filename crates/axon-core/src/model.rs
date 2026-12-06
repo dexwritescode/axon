@@ -10,8 +10,9 @@ use async_openai::{
     config::OpenAIConfig,
     error::OpenAIError,
     types::chat::{
-        ChatCompletionMessageToolCallChunk, ChatCompletionRequestMessage, ChatCompletionTools,
-        CreateChatCompletionRequestArgs, ReasoningEffort as Effort,
+        ChatCompletionMessageToolCallChunk, ChatCompletionRequestMessage,
+        ChatCompletionStreamOptions, ChatCompletionTools, CreateChatCompletionRequestArgs,
+        ReasoningEffort as Effort,
     },
 };
 use futures::{Stream, StreamExt, stream};
@@ -82,6 +83,9 @@ pub(crate) enum Delta {
     ToolCall(ChatCompletionMessageToolCallChunk),
     /// The reply hit `max_tokens` and was cut off.
     Truncated,
+    /// The request's size in tokens, the prompt and the reply; last, from
+    /// servers that report it.
+    Usage(u64),
 }
 
 /// A complete tool call. `args` is the JSON text as the model sent it.
@@ -154,7 +158,14 @@ impl ModelClient {
         tools: Vec<ChatCompletionTools>,
     ) -> Result<impl Stream<Item = Result<Delta>> + use<>> {
         let mut request = CreateChatCompletionRequestArgs::default();
-        request.model(&self.model).messages(messages).stream(true);
+        request
+            .model(&self.model)
+            .messages(messages)
+            .stream(true)
+            .stream_options(ChatCompletionStreamOptions {
+                include_usage: Some(true),
+                ..Default::default()
+            });
         // Some servers reject an empty list; with no tools, send none.
         if !tools.is_empty() {
             request.tools(tools);
@@ -181,8 +192,7 @@ impl ModelClient {
         Ok(stream.flat_map(|chunk| {
             let deltas: Vec<Result<Delta>> = match chunk {
                 Err(e) => vec![Err(server_error(e))],
-                Ok(chunk) => chunk
-                    .choices
+                Ok(Chunk { choices, usage }) => choices
                     .into_iter()
                     .flat_map(|choice| {
                         let reasoning = choice
@@ -200,6 +210,7 @@ impl ModelClient {
                             .chain(calls.into_iter().map(Delta::ToolCall))
                             .chain(truncated.then_some(Delta::Truncated))
                     })
+                    .chain(usage.map(|usage| Delta::Usage(usage.total())))
                     .map(Ok)
                     .collect(),
             };
@@ -213,6 +224,23 @@ impl ModelClient {
 #[derive(Deserialize)]
 struct Chunk {
     choices: Vec<Choice>,
+    /// With `include_usage`, on a last chunk with no choices.
+    usage: Option<Usage>,
+}
+
+/// Missing counts read as 0, so an odd `usage` doesn't fail the reply.
+#[derive(Deserialize)]
+struct Usage {
+    #[serde(default)]
+    prompt_tokens: u64,
+    #[serde(default)]
+    completion_tokens: u64,
+}
+
+impl Usage {
+    fn total(&self) -> u64 {
+        self.prompt_tokens + self.completion_tokens
+    }
 }
 
 #[derive(Deserialize)]
@@ -283,6 +311,7 @@ mod tests {
                     calls.push(chunk);
                 }
                 Delta::Truncated => texts.push("<truncated>".into()),
+                Delta::Usage(tokens) => texts.push(format!("<usage {tokens}>")),
             }
         }
         Ok((texts, calls.finish()))
@@ -346,6 +375,25 @@ mod tests {
         let client = ModelClient::new(&config(api_url(&server)));
 
         assert_eq!(collect(&client).await.unwrap().0, ["ok"]);
+    }
+
+    #[tokio::test]
+    async fn requests_ask_for_usage_and_the_last_chunk_gives_it() {
+        let usage = json!({
+            "id": "c", "object": "chat.completion.chunk", "created": 0, "model": "m",
+            "choices": [],
+            "usage": {"prompt_tokens": 15, "completion_tokens": 10, "total_tokens": 25}
+        });
+        let chunks = [
+            chunk(json!({"content": "Hi"}), Some("stop")),
+            usage.to_string(),
+        ];
+        let (server, client) = client_for(sse(&chunks)).await;
+
+        assert_eq!(collect(&client).await.unwrap().0, ["Hi", "<usage 25>"]);
+        let sent = server.received_requests().await.unwrap();
+        let body = sent[0].body_json::<serde_json::Value>().unwrap();
+        assert_eq!(body["stream_options"], json!({"include_usage": true}));
     }
 
     #[tokio::test]

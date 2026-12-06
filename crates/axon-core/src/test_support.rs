@@ -111,6 +111,7 @@ pub(crate) fn agent(server: &MockServer, cwd: &Path) -> Agent {
         request_pause: RequestPause::Fixed(Duration::ZERO),
         seen: Default::default(),
         background: Default::default(),
+        used: Default::default(),
     }
 }
 
@@ -131,7 +132,42 @@ pub(crate) async fn spawn_saving(
     saved: Saved,
     keep: impl Send + 'static,
 ) -> SessionHandle {
-    spawn_mcp_saving(agent, async { Started::default() }, store, saved, keep).await
+    spawn_mcp_saving(
+        agent,
+        None,
+        async { Started::default() },
+        store,
+        saved,
+        keep,
+    )
+    .await
+}
+
+/// Like `spawn_saving`, with a context limit of `limit` tokens.
+pub(crate) async fn spawn_limited(
+    agent: Agent,
+    limit: u64,
+    store: Store,
+    keep: impl Send + 'static,
+) -> SessionHandle {
+    let mcp = async { Started::default() };
+    spawn_mcp_saving(agent, Some(limit), mcp, store, Saved::default(), keep).await
+}
+
+/// A 200 SSE response streaming these text deltas, then the request's
+/// usage: `tokens` in all.
+pub(crate) fn reply_using(deltas: &[&str], tokens: u64) -> ResponseTemplate {
+    let mut chunks: Vec<String> = deltas
+        .iter()
+        .map(|delta| chunk(json!({"content": delta}), None))
+        .collect();
+    let usage = json!({
+        "id": "chatcmpl-test", "object": "chat.completion.chunk", "created": 0,
+        "model": "test-model", "choices": [],
+        "usage": {"prompt_tokens": tokens - 1, "completion_tokens": 1, "total_tokens": tokens}
+    });
+    chunks.push(usage.to_string());
+    sse(&chunks)
 }
 
 /// Like `spawn_started`, with the MCP tools `mcp` starts.
@@ -141,11 +177,12 @@ pub(crate) async fn spawn_mcp(
 ) -> SessionHandle {
     let root = tempfile::tempdir().unwrap();
     let store = Store::new(root.path(), &agent.cwd, "test-model");
-    spawn_mcp_saving(agent, mcp, store, Saved::default(), root).await
+    spawn_mcp_saving(agent, None, mcp, store, Saved::default(), root).await
 }
 
 async fn spawn_mcp_saving(
     agent: Agent,
+    limit: Option<u64>,
     mcp: impl Future<Output = Started> + Send + 'static,
     store: Store,
     saved: Saved,
@@ -155,8 +192,11 @@ async fn spawn_mcp_saving(
         id,
         commands,
         events: mut all,
-    } = crate::session::spawn(agent, async { None }, mcp, store, saved);
-    assert_eq!(all.recv().await, Some(Event::ContextLimit { tokens: None }));
+    } = crate::session::spawn(agent, async move { limit }, mcp, store, saved);
+    assert_eq!(
+        all.recv().await,
+        Some(Event::ContextLimit { tokens: limit })
+    );
     let (tx, events) = mpsc::channel(crate::session::EVENT_BUFFER);
     tokio::spawn(async move {
         let _keep = keep;
