@@ -96,7 +96,8 @@ pub(crate) fn schemas() -> Vec<ChatCompletionTools> {
                  and the last {} KB). Background jobs are killed when the command exits. \
                  With background: true, it starts the command and returns at once, so you can go on; \
                  it runs with no timeout until it exits or the session ends. See its output meanwhile \
-                 with command_output; when it ends, you are told before the user's next message.",
+                 with command_output, or stop it with stop_command; when it ends by itself, you are \
+                 told before the user's next message.",
                 shell::SHELL,
                 (shell::HEAD_BYTES + shell::TAIL_BYTES) / 1024,
                 shell::HEAD_BYTES / 1024,
@@ -130,6 +131,18 @@ pub(crate) fn schemas() -> Vec<ChatCompletionTools> {
             }),
         ),
         schema(
+            "stop_command",
+            "Stop a background command (started by run_command with background: true), and \
+             everything it started. You are told how it ended and its last lines.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer", "description": "The background command's number"}
+                },
+                "required": ["id"]
+            }),
+        ),
+        schema(
             "find",
             "Find files by name or path with a glob, skipping those ignored by .gitignore.",
             json!({
@@ -156,13 +169,14 @@ pub(crate) fn schemas() -> Vec<ChatCompletionTools> {
 }
 
 /// The schemas of the tools in `names`, in the usual order; all of them
-/// when `names` is None. `command_output` comes with `run_command`.
+/// when `names` is None. `command_output` and `stop_command` come with
+/// `run_command`.
 pub(crate) fn enabled(names: Option<&[String]>) -> Vec<ChatCompletionTools> {
     let mut tools = schemas();
     if let Some(names) = names {
         let named = |name: &str| names.iter().any(|named| named == name);
         tools.retain(|tool| match self::name(tool) {
-            "command_output" => named("run_command"),
+            "command_output" | "stop_command" => named("run_command"),
             name => named(name),
         });
     }
@@ -204,6 +218,8 @@ pub(crate) enum Action {
     /// `command_output`: background command `id`'s state and output, from
     /// line `from`.
     CommandOutput { id: u64, from: Option<usize> },
+    /// `stop_command`: stop background command `id`.
+    StopCommand { id: u64 },
 }
 
 /// Run a tool call inside `cwd`: what it produced, or an error message for the model.
@@ -223,6 +239,9 @@ pub(crate) fn run(cwd: &Path, name: &str, args: &str) -> Result<Action, String> 
         "run_command" => shell::run_command(&args).map(Action::Run),
         "ask_user" => ask(&args),
         "command_output" => command_output(&args),
+        "stop_command" => Ok(Action::StopCommand {
+            id: optional_usize(&args, "id")?.ok_or("id is required")? as u64,
+        }),
         _ => Err(format!("unknown tool: {name}")),
     }
 }
@@ -359,9 +378,10 @@ mod tests {
         assert!(enabled(Some(&[])).is_empty());
         assert_eq!(
             names(enabled(Some(&["run_command".into()]))),
-            ["run_command", "command_output"]
+            ["run_command", "command_output", "stop_command"]
         );
         assert!(enabled(Some(&["command_output".into()])).is_empty());
+        assert!(enabled(Some(&["stop_command".into()])).is_empty());
     }
 
     #[test]
@@ -375,6 +395,13 @@ mod tests {
             })
         );
         assert_eq!(output("{}"), Err("id is required".into()));
+    }
+
+    #[test]
+    fn stop_command_needs_an_id() {
+        let stop = |args| run(Path::new("."), "stop_command", args);
+        assert_eq!(stop(r#"{"id": 2}"#), Ok(Action::StopCommand { id: 2 }));
+        assert_eq!(stop("{}"), Err("id is required".into()));
     }
 
     #[test]

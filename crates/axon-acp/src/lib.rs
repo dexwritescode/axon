@@ -488,7 +488,7 @@ fn kind(name: &str) -> ToolKind {
         "read_file" => ToolKind::Read,
         "list_dir" | "grep" | "find" => ToolKind::Search,
         "write_file" | "edit_file" => ToolKind::Edit,
-        "run_command" => ToolKind::Execute,
+        "run_command" | "stop_command" => ToolKind::Execute,
         _ => ToolKind::Other,
     }
 }
@@ -537,9 +537,12 @@ fn command_finished(call: u64, exit: Exit, output: String) -> SessionUpdate {
         tail: String::new(),
         exit,
     });
+    // How it ended, for clients to tell one the model stopped from one
+    // that failed: {"exit": {"type": "cancelled"}}.
     let fields = ToolCallUpdateFields::new()
         .status(status)
-        .content(vec![ToolCallContent::from(text)]);
+        .content(vec![ToolCallContent::from(text)])
+        .raw_output(serde_json::json!({ "exit": exit }));
     SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(call.to_string(), fields))
 }
 
@@ -1189,6 +1192,10 @@ mod tests {
         assert_eq!(
             update.fields.content,
             Some(vec![ToolCallContent::from("built\n[exit code 2]")])
+        );
+        assert_eq!(
+            update.fields.raw_output,
+            Some(serde_json::json!({"exit": {"type": "code", "value": 2}}))
         );
 
         // The next prompt still works.

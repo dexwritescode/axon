@@ -1,5 +1,7 @@
 use std::env;
+use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Result, bail};
 use axon_core::CoreFactory;
@@ -12,8 +14,61 @@ enum Cli {
     Acp,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// How long the end waits for blocking work still running.
+const SHUTDOWN: Duration = Duration::from_secs(1);
+
+fn main() -> ExitCode {
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let ended = runtime.block_on(async {
+        tokio::select! {
+            result = run() => Ended::Done(result),
+            signal = signal() => Ended::Signal(signal),
+        }
+    });
+    // Dropping the runtime drops every task, and with them the commands
+    // still running: each one's process group is killed. A signal ends
+    // axon the same way, so it leaves nothing running behind it.
+    runtime.shutdown_timeout(SHUTDOWN);
+    match ended {
+        Ended::Done(Ok(())) => ExitCode::SUCCESS,
+        Ended::Done(Err(e)) => {
+            eprintln!("Error: {e:?}");
+            ExitCode::FAILURE
+        }
+        Ended::Signal(number) => ExitCode::from(128 + number),
+    }
+}
+
+enum Ended {
+    Done(Result<()>),
+    /// Ended by this signal.
+    Signal(u8),
+}
+
+/// The first SIGINT, SIGTERM or SIGHUP (Ctrl-C on Windows); its number.
+#[cfg(unix)]
+async fn signal() -> u8 {
+    use tokio::signal::unix::{SignalKind, signal};
+    let listen = |kind| signal(kind).expect("signal handler");
+    let (mut int, mut term, mut hup) = (
+        listen(SignalKind::interrupt()),
+        listen(SignalKind::terminate()),
+        listen(SignalKind::hangup()),
+    );
+    tokio::select! {
+        _ = int.recv() => 2,
+        _ = term.recv() => 15,
+        _ = hup.recv() => 1,
+    }
+}
+
+#[cfg(windows)]
+async fn signal() -> u8 {
+    let _ = tokio::signal::ctrl_c().await;
+    2
+}
+
+async fn run() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     match cli(&args)? {
         Cli::Tui(resume) => {

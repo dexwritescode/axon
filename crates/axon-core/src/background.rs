@@ -58,6 +58,10 @@ struct Command {
     log: Arc<Mutex<Log>>,
     /// How it ended, and after how long; None while it runs.
     ended: Mutex<Option<(Exit, Duration)>>,
+    /// Stops it (`stop_command`); cancelled with the session's too.
+    stop: CancellationToken,
+    /// Cancelled once it ended and `ended` is set, or the session ended.
+    done: CancellationToken,
 }
 
 /// A background command that ended.
@@ -84,19 +88,20 @@ impl Finished {
         }
     }
 
-    /// What the model is told, before the next prompt.
-    pub(crate) fn notice(&self) -> String {
-        let output = match self.output.trim_end() {
-            "" => "It printed nothing.".to_string(),
-            output => format!("Its last lines:\n{output}"),
-        };
-        format!(
-            "[Background command {} (`{}`) {} after {}. {output}\nSee all of it with command_output.]",
+    /// What the model is told, before the next prompt; nothing for one it
+    /// stopped, since it knows.
+    pub(crate) fn notice(&self) -> Option<String> {
+        if self.exit == Exit::Cancelled {
+            return None;
+        }
+        Some(format!(
+            "[Background command {} (`{}`) {} after {}. {}\nSee all of it with command_output.]",
             self.id,
             self.command,
             ending(self.exit),
             duration(self.took),
-        )
+            last_lines(&self.output),
+        ))
     }
 }
 
@@ -112,6 +117,8 @@ impl Background {
             started: Instant::now(),
             log,
             ended: Mutex::default(),
+            stop: self.stop.child_token(),
+            done: CancellationToken::new(),
         });
         let id = {
             let mut commands = self.commands.lock().expect("background lock");
@@ -119,15 +126,16 @@ impl Background {
             commands.insert(id, Arc::clone(&command));
             id
         };
-        let (stop, finished) = (self.stop.clone(), self.finished.clone());
+        let (session, finished) = (self.stop.clone(), self.finished.clone());
         tokio::spawn(async move {
+            let _done = command.done.clone().drop_guard();
             let exit = child
                 .wait_or(async {
-                    stop.cancelled().await;
+                    command.stop.cancelled().await;
                     Exit::Cancelled
                 })
                 .await;
-            if exit == Exit::Cancelled {
+            if session.is_cancelled() {
                 return; // the session ended; nobody to tell
             }
             *command.ended.lock().expect("ended lock") = Some((exit, command.started.elapsed()));
@@ -189,6 +197,45 @@ impl Background {
             "`{}`: {state}; {range}{dropped}{unended}. Next, from {next}.\n{}",
             command.command,
             shorten(start, &lines.text)
+        ))
+    }
+
+    /// For `stop_command`: kill command `id` and what it started, wait for
+    /// it to end; what happened, with its last lines.
+    pub(crate) async fn stop(&self, id: u64) -> Result<String, String> {
+        let command = self
+            .get(id)
+            .ok_or_else(|| format!("no background command {id}"))?;
+        let stopped_before = matches!(
+            *command.ended.lock().expect("ended lock"),
+            Some((Exit::Cancelled, _))
+        );
+        command.stop.cancel();
+        command.done.cancelled().await;
+        let (exit, took) =
+            (*command.ended.lock().expect("ended lock")).ok_or("the session is ending")?;
+        let what = match exit {
+            Exit::Cancelled if stopped_before => format!(
+                "Background command {id} (`{}`) was already stopped, after {}.",
+                command.command,
+                duration(took)
+            ),
+            Exit::Cancelled => format!(
+                "Stopped background command {id} (`{}`) after {}.",
+                command.command,
+                duration(took)
+            ),
+            _ => format!(
+                "Background command {id} (`{}`) {} after {}, before it could be stopped.",
+                command.command,
+                ending(exit),
+                duration(took)
+            ),
+        };
+        let output = command.log.lock().expect("log lock").last(LAST_LINES);
+        Ok(format!(
+            "{what} {}",
+            last_lines(keep_end(&output, LAST_BYTES))
         ))
     }
 
@@ -364,7 +411,15 @@ fn ending(exit: Exit) -> String {
         Exit::Code(code) => format!("exited with code {code}"),
         Exit::Killed => "was killed by a signal".into(),
         Exit::TimedOut { secs } => format!("timed out after {secs} s"),
-        Exit::Cancelled => "was cancelled".into(),
+        Exit::Cancelled => "was stopped".into(),
+    }
+}
+
+/// A command's last lines, as the model is told them.
+fn last_lines(output: &str) -> String {
+    match output.trim_end() {
+        "" => "It printed nothing.".to_string(),
+        output => format!("Its last lines:\n{output}"),
     }
 }
 
@@ -554,7 +609,7 @@ mod tests {
             "`echo one; sleep 0.3; echo two; exit 3`: exited with code 3 after 0s; no output from line 3. Next, from 3.\n"
         );
         assert_eq!(
-            finished.notice(),
+            finished.notice().unwrap(),
             "[Background command 1 (`echo one; sleep 0.3; echo two; exit 3`) exited with code 3 after 0s. \
              Its last lines:\none\ntwo\nSee all of it with command_output.]"
         );
@@ -600,6 +655,69 @@ mod tests {
         assert_eq!(receiver.recv().await, None, "nothing reported");
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stopped_command_is_killed_with_what_it_started_and_the_model_not_told() {
+        let dir = TempDir::new().unwrap();
+        let background = Background::default();
+        let mut receiver = background.receiver().unwrap();
+        let command = "echo one; (sleep 1; touch late.txt) & sleep 30";
+        let id = background.start(&run(command), dir.path(), 1).unwrap();
+        while !background.output(id, None).unwrap().ends_with("\none") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let stopped = tokio::time::timeout(Duration::from_secs(5), background.stop(id))
+            .await
+            .expect("it stops")
+            .unwrap();
+
+        let start = format!("Stopped background command 1 (`{command}`) after ");
+        assert!(stopped.starts_with(&start), "{stopped}");
+        assert!(stopped.ends_with("s. Its last lines:\none"), "{stopped}");
+        let output = background.output(id, None).unwrap();
+        assert!(
+            output.starts_with(&format!("`{command}`: was stopped after ")),
+            "{output}"
+        );
+        let again = background.stop(id).await.unwrap();
+        assert!(
+            again.starts_with(&format!(
+                "Background command 1 (`{command}`) was already stopped, after "
+            )),
+            "{again}"
+        );
+        assert_eq!(next_finished(&mut receiver).await, id);
+        let finished = background.finished(id).unwrap();
+        assert_eq!(finished.exit, Exit::Cancelled);
+        assert_eq!(finished.notice(), None);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(!dir.path().join("late.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stopping_a_command_that_ended_says_how_it_ended() {
+        let dir = TempDir::new().unwrap();
+        let background = Background::default();
+        let mut receiver = background.receiver().unwrap();
+        let id = background.start(&run("exit 4"), dir.path(), 1).unwrap();
+        next_finished(&mut receiver).await;
+
+        assert_eq!(
+            background.stop(id).await,
+            Ok(
+                "Background command 1 (`exit 4`) exited with code 4 after 0s, before it \
+                could be stopped. It printed nothing."
+                    .into()
+            )
+        );
+        assert_eq!(
+            background.stop(9).await,
+            Err("no background command 9".into())
+        );
+    }
+
     #[test]
     fn a_command_that_printed_nothing_says_so() {
         let finished = Finished {
@@ -612,7 +730,7 @@ mod tests {
         };
 
         assert_eq!(
-            finished.notice(),
+            finished.notice().unwrap(),
             "[Background command 2 (`true`) exited with code 0 after 1m 1s. It printed nothing.\n\
              See all of it with command_output.]"
         );
