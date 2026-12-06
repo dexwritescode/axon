@@ -88,16 +88,20 @@ impl Finished {
         }
     }
 
-    /// What the model is told, before the next prompt.
-    pub(crate) fn notice(&self) -> String {
-        format!(
+    /// What the model is told, before the next prompt; nothing for one it
+    /// stopped, since it knows.
+    pub(crate) fn notice(&self) -> Option<String> {
+        if self.exit == Exit::Cancelled {
+            return None;
+        }
+        Some(format!(
             "[Background command {} (`{}`) {} after {}. {}\nSee all of it with command_output.]",
             self.id,
             self.command,
             ending(self.exit),
             duration(self.took),
             last_lines(&self.output),
-        )
+        ))
     }
 }
 
@@ -135,10 +139,7 @@ impl Background {
                 return; // the session ended; nobody to tell
             }
             *command.ended.lock().expect("ended lock") = Some((exit, command.started.elapsed()));
-            // One the model stopped isn't reported: it knows.
-            if exit != Exit::Cancelled {
-                let _ = finished.send(id);
-            }
+            let _ = finished.send(id);
         });
         Ok(id)
     }
@@ -608,7 +609,7 @@ mod tests {
             "`echo one; sleep 0.3; echo two; exit 3`: exited with code 3 after 0s; no output from line 3. Next, from 3.\n"
         );
         assert_eq!(
-            finished.notice(),
+            finished.notice().unwrap(),
             "[Background command 1 (`echo one; sleep 0.3; echo two; exit 3`) exited with code 3 after 0s. \
              Its last lines:\none\ntwo\nSee all of it with command_output.]"
         );
@@ -656,7 +657,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_stopped_command_is_killed_with_what_it_started_and_not_reported() {
+    async fn a_stopped_command_is_killed_with_what_it_started_and_the_model_not_told() {
         let dir = TempDir::new().unwrap();
         let background = Background::default();
         let mut receiver = background.receiver().unwrap();
@@ -686,14 +687,12 @@ mod tests {
             )),
             "{again}"
         );
-        assert!(
-            background
-                .finished(id)
-                .is_some_and(|f| f.exit == Exit::Cancelled)
-        );
+        assert_eq!(next_finished(&mut receiver).await, id);
+        let finished = background.finished(id).unwrap();
+        assert_eq!(finished.exit, Exit::Cancelled);
+        assert_eq!(finished.notice(), None);
         tokio::time::sleep(Duration::from_millis(1500)).await;
         assert!(!dir.path().join("late.txt").exists());
-        assert!(receiver.try_recv().is_err(), "nothing reported");
     }
 
     #[cfg(unix)]
@@ -731,7 +730,7 @@ mod tests {
         };
 
         assert_eq!(
-            finished.notice(),
+            finished.notice().unwrap(),
             "[Background command 2 (`true`) exited with code 0 after 1m 1s. It printed nothing.\n\
              See all of it with command_output.]"
         );

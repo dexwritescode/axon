@@ -85,7 +85,7 @@ async fn run(
             biased;
             Some(id) = finished.recv() => {
                 if let Some(finished) = agent.background.finished(id) {
-                    notices.push(finished.notice());
+                    notices.extend(finished.notice());
                     if events.send(finished.event()).await.is_err() {
                         return;
                     }

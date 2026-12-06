@@ -1438,7 +1438,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_stopped_background_command_is_not_reported_again() {
+    async fn a_stopped_background_commands_end_reaches_the_frontend_not_the_model() {
         let (server, _dir, mut handle) = session_with_notes(25).await;
         let args = r#"{"command":"echo one; sleep 30","background":true}"#;
         respond(&server, tool_calls(&[("c1", "run_command", args)])).await;
@@ -1460,8 +1460,15 @@ mod tests {
             "{stopped}"
         );
         assert!(stopped.ends_with("s. Its last lines:\none"), "{stopped}");
-        let late = tokio::time::timeout(Duration::from_millis(500), handle.events.recv()).await;
-        assert!(late.is_err(), "nothing told between turns: {late:?}");
+        // The frontend hears of its end; the model doesn't.
+        assert!(matches!(
+            next_event(&mut handle).await,
+            Event::CommandFinished {
+                id: 1,
+                exit: Exit::Cancelled,
+                ..
+            }
+        ));
         respond(&server, reply(&["Ok."])).await;
         prompt(&mut handle, "thanks").await;
         let sent = &sent_messages(&server).await[3];
