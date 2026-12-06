@@ -25,6 +25,7 @@ pub(crate) fn config(base_url: String) -> ModelConfig {
         request_pause: RequestPause::Fixed(Duration::ZERO),
         max_tokens: 4096,
         reasoning_effort: None,
+        request_timeout: None,
     }
 }
 
@@ -96,6 +97,17 @@ pub(crate) fn tool_calls(calls: &[(&str, &str, &str)]) -> ResponseTemplate {
     }
     chunks.push(chunk(json!({}), Some("tool_calls")));
     sse(&chunks)
+}
+
+/// Like `agent`, its requests limited to `limit` each.
+pub(crate) fn agent_timed(server: &MockServer, cwd: &Path, limit: Duration) -> Agent {
+    Agent {
+        client: ModelClient::new(&ModelConfig {
+            request_timeout: Some(limit),
+            ..config(api_url(server))
+        }),
+        ..agent(server, cwd)
+    }
 }
 
 /// An agent talking to `server`, working in `cwd`.

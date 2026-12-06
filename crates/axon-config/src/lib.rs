@@ -255,6 +255,13 @@ fn model(lookup: impl Fn(&str) -> Option<String>) -> Result<ModelConfig, ConfigE
         .map(|effort| effort.parse())
         .transpose()
         .map_err(|e| invalid("AXON_REASONING_EFFORT", format!("{e}")))?;
+    let timeout = var("AXON_REQUEST_TIMEOUT_SECS", "300");
+    let timeout: u64 = timeout.parse().map_err(|_| {
+        invalid(
+            "AXON_REQUEST_TIMEOUT_SECS",
+            format!("not a whole number of seconds: {timeout}"),
+        )
+    })?;
     Ok(ModelConfig {
         backend,
         base_url: var("OPENAI_BASE_URL", "http://localhost:1234/v1"),
@@ -263,6 +270,8 @@ fn model(lookup: impl Fn(&str) -> Option<String>) -> Result<ModelConfig, ConfigE
         request_pause,
         max_tokens,
         reasoning_effort,
+        // 0 means no limit.
+        request_timeout: (timeout > 0).then(|| Duration::from_secs(timeout)),
     })
 }
 
@@ -508,6 +517,7 @@ mod tests {
         assert_eq!(config.request_pause, RequestPause::Fixed(Duration::ZERO));
         assert_eq!(config.max_tokens, 16384);
         assert_eq!(config.reasoning_effort, None);
+        assert_eq!(config.request_timeout, Some(Duration::from_secs(300)));
     }
 
     #[test]
@@ -518,6 +528,7 @@ mod tests {
             "AXON_MAX_TOKENS" => Some("2048".into()),
             "AXON_BACKEND" => Some("ollama".into()),
             "AXON_REASONING_EFFORT" => Some("none".into()),
+            "AXON_REQUEST_TIMEOUT_SECS" => Some("60".into()),
             _ => Some(format!("{name}-value")),
         })
         .unwrap();
@@ -535,6 +546,7 @@ mod tests {
         assert_eq!(config.max_tokens, 2048);
         assert_eq!(config.backend, Backend::Ollama);
         assert_eq!(config.reasoning_effort, Some(ReasoningEffort::None));
+        assert_eq!(config.request_timeout, Some(Duration::from_secs(60)));
     }
 
     #[test]
@@ -588,6 +600,19 @@ mod tests {
                 format!("AXON_REQUEST_PAUSE_RATIO: not a number from 0 up: {bad}")
             );
         }
+    }
+
+    #[test]
+    fn a_request_timeout_of_0_is_no_limit_and_a_bad_one_is_an_error() {
+        let timeout = |value: &'static str| {
+            model(move |name| (name == "AXON_REQUEST_TIMEOUT_SECS").then(|| value.into()))
+        };
+
+        assert_eq!(timeout("0").unwrap().request_timeout, None);
+        assert_eq!(
+            timeout("2.5").unwrap_err().to_string(),
+            "AXON_REQUEST_TIMEOUT_SECS: not a whole number of seconds: 2.5"
+        );
     }
 
     #[test]

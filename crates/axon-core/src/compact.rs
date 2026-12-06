@@ -124,6 +124,12 @@ impl Agent {
             match delta? {
                 Delta::Text(text) => summary.push_str(&text),
                 Delta::Truncated => bail!("the summary was cut off at the token limit"),
+                Delta::TimedOut(limit) => {
+                    bail!(
+                        "the summary took over {} s (AXON_REQUEST_TIMEOUT_SECS)",
+                        limit.as_secs()
+                    )
+                }
                 _ => {}
             }
         }
