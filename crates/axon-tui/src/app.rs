@@ -509,6 +509,8 @@ impl App {
                 self.context_limit = tokens;
                 Vec::new()
             }
+            // Not shown yet (todo); the model still hears of it with the next prompt.
+            Event::CommandFinished { .. } => Vec::new(),
             Event::History { items } => items
                 .into_iter()
                 .flat_map(|item| match item {

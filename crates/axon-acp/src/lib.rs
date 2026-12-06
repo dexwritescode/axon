@@ -1,7 +1,7 @@
 //! ACP (Agent Client Protocol) frontend: serves core sessions to an ACP
 //! client, such as Zed, over stdio.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -22,7 +22,7 @@ use axon_protocol::{
     Change, Command, Event, Exit, McpServer, McpTransport, Resume, SessionFactory, StopReason,
     ToolResult,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 /// The permission option that approves a change.
 const ALLOW: &str = "allow";
@@ -47,8 +47,71 @@ struct Session {
     /// The client's working directory; tool paths are relative to it.
     cwd: PathBuf,
     commands: mpsc::Sender<Command>,
-    /// Taken by the running prompt; None while a turn runs.
-    events: Option<mpsc::Receiver<Event>>,
+    /// Reads the session's events between turns; taken by the running
+    /// prompt, so None while a turn runs.
+    idle: Option<Idle>,
+}
+
+/// A session's events, and those read between turns for the next prompt.
+struct Events {
+    receiver: mpsc::Receiver<Event>,
+    early: VecDeque<Event>,
+}
+
+impl Events {
+    async fn next(&mut self) -> Option<Event> {
+        match self.early.pop_front() {
+            Some(event) => Some(event),
+            None => self.receiver.recv().await,
+        }
+    }
+}
+
+/// Reads a session's events while no prompt runs: tells the client about
+/// background commands that end, and keeps any other event for the next
+/// prompt (such as an MCP server's error when the session starts).
+struct Idle {
+    stop: oneshot::Sender<()>,
+    events: oneshot::Receiver<Events>,
+}
+
+impl Idle {
+    fn start(connection: &ConnectionTo<Client>, id: String, mut events: Events) -> Self {
+        let (stop, mut stopped) = oneshot::channel();
+        let (give, given) = oneshot::channel();
+        let task_connection = connection.clone();
+        let task = async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut stopped => break,
+                    event = events.receiver.recv() => match event {
+                        Some(Event::CommandFinished { call, exit, output, .. }) => {
+                            let update = command_finished(call, exit, output);
+                            let _ = task_connection
+                                .send_notification(SessionNotification::new(id.clone(), update));
+                        }
+                        Some(event) => events.early.push_back(event),
+                        None => break,
+                    },
+                }
+            }
+            let _ = give.send(events);
+            Ok(())
+        };
+        // If it can't run, the next prompt finds the events gone and fails.
+        let _ = connection.spawn(task);
+        Self {
+            stop,
+            events: given,
+        }
+    }
+
+    /// Stop reading; the events, unless the session is gone.
+    async fn take(self) -> Option<Events> {
+        let _ = self.stop.send(());
+        self.events.await.ok()
+    }
 }
 
 type Sessions = Arc<Mutex<HashMap<String, Session>>>;
@@ -80,15 +143,19 @@ async fn serve_on(
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
-            async move |request: NewSessionRequest, responder, _connection| {
+            async move |request: NewSessionRequest, responder, connection| {
                 let servers = session_servers(request.mcp_servers);
                 match factory.new_session(request.cwd.clone(), Resume::New, servers) {
                     Ok(handle) => {
                         let id = handle.id.clone();
+                        let events = Events {
+                            receiver: handle.events,
+                            early: VecDeque::new(),
+                        };
                         let session = Session {
                             cwd: request.cwd,
                             commands: handle.commands,
-                            events: Some(handle.events),
+                            idle: Some(Idle::start(&connection, id.clone(), events)),
                         };
                         lock(&for_new).insert(id.clone(), session);
                         responder.respond(NewSessionResponse::new(id))
@@ -107,12 +174,12 @@ async fn serve_on(
                 };
                 let taken = match lock(&for_prompt).get_mut(&id) {
                     None => Err(Error::session_not_found(id.clone())),
-                    Some(session) => match session.events.take() {
+                    Some(session) => match session.idle.take() {
                         None => Err(invalid("a turn is already running")),
-                        Some(events) => Ok((session.cwd.clone(), session.commands.clone(), events)),
+                        Some(idle) => Ok((session.cwd.clone(), session.commands.clone(), idle)),
                     },
                 };
-                let (cwd, commands, mut events) = match taken {
+                let (cwd, commands, idle) = match taken {
                     Ok(taken) => taken,
                     Err(e) => return responder.respond_with_error(e),
                 };
@@ -129,13 +196,20 @@ async fn serve_on(
                         commands: &commands,
                         forms,
                     };
+                    let Some(mut events) = idle.take().await else {
+                        drop(lock(&sessions).remove(&id));
+                        return responder.respond_with_error(internal("the session ended"));
+                    };
                     let stop = prompt.run(text, &mut events).await;
                     // After an error the turn may still be running, so its
                     // events can't go to the next prompt: drop the session,
-                    // which cancels the turn.
+                    // which cancels the turn. Otherwise read its events again
+                    // until the next prompt.
                     let mut sessions = lock(&sessions);
                     match (&stop, sessions.get_mut(&id)) {
-                        (Ok(_), Some(session)) => session.events = Some(events),
+                        (Ok(_), Some(session)) => {
+                            session.idle = Some(Idle::start(&task_connection, id.clone(), events));
+                        }
                         _ => drop(sessions.remove(&id)),
                     }
                     drop(sessions);
@@ -176,11 +250,7 @@ struct Prompt<'a> {
 
 impl Prompt<'_> {
     /// Send `text` as a prompt and relay the turn's events until it ends.
-    async fn run(
-        &self,
-        text: String,
-        events: &mut mpsc::Receiver<Event>,
-    ) -> Result<AcpStop, Error> {
+    async fn run(&self, text: String, events: &mut Events) -> Result<AcpStop, Error> {
         let ended = || internal("the session ended");
         self.commands
             .send(Command::Prompt { text })
@@ -191,7 +261,7 @@ impl Prompt<'_> {
         loop {
             let event = match next.take() {
                 Some(event) => event,
-                None => events.recv().await.ok_or_else(ended)?,
+                None => events.next().await.ok_or_else(ended)?,
             };
             match event {
                 Event::TurnEnded { stop } => return Ok(stop_reason(stop)),
@@ -233,7 +303,7 @@ impl Prompt<'_> {
                     let answer = match self.forms {
                         true => tokio::select! {
                             answer = self.question(id, question) => answer,
-                            event = events.recv() => {
+                            event = events.next() => {
                                 next = Some(event.ok_or_else(ended)?);
                                 continue;
                             }
@@ -245,6 +315,11 @@ impl Prompt<'_> {
                         .await
                         .map_err(|_| ended())?;
                 }
+                // Sent between turns, but it can come just before this
+                // prompt's turn starts.
+                Event::CommandFinished {
+                    call, exit, output, ..
+                } => self.update(command_finished(call, exit, output))?,
                 Event::ContextLimit { .. }
                 | Event::History { .. }
                 | Event::ToolCallStreaming { .. }
@@ -273,8 +348,15 @@ impl Prompt<'_> {
                 .content(vec![ToolCallContent::Diff(
                     Diff::new(self.cwd.join(&path), new_text).old_text(old_text),
                 )]),
-            Change::RunCommand { command } => {
-                ToolCallUpdateFields::new().title(format!("Run {command}"))
+            Change::RunCommand {
+                command,
+                background,
+            } => {
+                let title = match background {
+                    true => format!("Run {command} (in the background)"),
+                    false => format!("Run {command}"),
+                };
+                ToolCallUpdateFields::new().title(title)
             }
             Change::CallTool { tool, args } => ToolCallUpdateFields::new()
                 .title(format!("Call {tool}"))
@@ -444,6 +526,21 @@ fn finished(result: ToolResult) -> (ToolCallStatus, String) {
             (status, text)
         }
     }
+}
+
+/// The late update to the `run_command` call `call`, whose background
+/// command ended with `exit` after printing `output` (its last lines).
+fn command_finished(call: u64, exit: Exit, output: String) -> SessionUpdate {
+    let (status, text) = finished(ToolResult::Command {
+        head: output,
+        cut: 0,
+        tail: String::new(),
+        exit,
+    });
+    let fields = ToolCallUpdateFields::new()
+        .status(status)
+        .content(vec![ToolCallContent::from(text)]);
+    SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(call.to_string(), fields))
 }
 
 fn stop_reason(stop: StopReason) -> AcpStop {
@@ -1030,12 +1127,108 @@ mod tests {
     async fn a_command_asks_with_its_command_line() {
         let command = Change::RunCommand {
             command: "date".into(),
+            background: false,
         };
         let (approve, asked) = approval(Answer::Allow, command).await;
 
         assert!(approve);
         assert_eq!(asked.tool_call.fields.title.as_deref(), Some("Run date"));
         assert_eq!(asked.tool_call.fields.content, None);
+    }
+
+    #[tokio::test]
+    async fn a_background_command_asks_saying_so() {
+        let command = Change::RunCommand {
+            command: "make".into(),
+            background: true,
+        };
+        let (_, asked) = approval(Answer::Allow, command).await;
+
+        assert_eq!(
+            asked.tool_call.fields.title.as_deref(),
+            Some("Run make (in the background)")
+        );
+    }
+
+    /// The next update, which must come within 5 s.
+    async fn next_update(test: &mut Test) -> SessionUpdate {
+        tokio::time::timeout(Duration::from_secs(5), test.updates.recv())
+            .await
+            .expect("no update")
+            .unwrap()
+    }
+
+    fn command_finished_event(exit: Exit) -> Event {
+        Event::CommandFinished {
+            id: 1,
+            call: 4,
+            command: "make".into(),
+            exit,
+            output: "built".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_background_command_ending_between_turns_updates_its_tool_call() {
+        let mut test = start(Answer::Allow).await;
+        let pending = test.prompt(&["build"]);
+        test.core.next().await;
+        let end = Event::TurnEnded {
+            stop: StopReason::EndTurn,
+        };
+        test.core.send(end.clone()).await;
+        response(pending).await.unwrap();
+
+        test.core.send(command_finished_event(Exit::Code(2))).await;
+
+        let SessionUpdate::ToolCallUpdate(update) = next_update(&mut test).await else {
+            panic!("not a tool call update");
+        };
+        assert_eq!(update.tool_call_id.to_string(), "4");
+        assert_eq!(update.fields.status, Some(ToolCallStatus::Failed));
+        assert_eq!(
+            update.fields.content,
+            Some(vec![ToolCallContent::from("built\n[exit code 2]")])
+        );
+
+        // The next prompt still works.
+        let pending = test.prompt(&["and?"]);
+        assert!(matches!(test.core.next().await, Command::Prompt { .. }));
+        test.core.send(end).await;
+        assert_eq!(
+            response(pending).await.unwrap().stop_reason,
+            AcpStop::EndTurn
+        );
+    }
+
+    #[tokio::test]
+    async fn events_sent_before_a_prompt_reach_it_and_a_command_ending_meanwhile_too() {
+        let mut test = start(Answer::Allow).await;
+        let error = Event::Error {
+            message: "server down".into(),
+        };
+        test.core.send(error).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(test.updates().is_empty(), "kept for the next prompt");
+
+        let pending = test.prompt(&["hi"]);
+        test.core.next().await;
+        test.core.send(command_finished_event(Exit::Code(0))).await;
+        let end = Event::TurnEnded {
+            stop: StopReason::EndTurn,
+        };
+        test.core.send(end).await;
+        response(pending).await.unwrap();
+
+        let updates = test.updates();
+        assert_eq!(
+            text_of(&updates[0]),
+            Some(("message", "Error: server down\n".into()))
+        );
+        let SessionUpdate::ToolCallUpdate(update) = &updates[1] else {
+            panic!("not a tool call update: {updates:?}");
+        };
+        assert_eq!(update.fields.status, Some(ToolCallStatus::Completed));
     }
 
     #[tokio::test]

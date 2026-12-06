@@ -54,6 +54,16 @@ pub enum Event {
     Error { message: String },
     /// The turn started by the last `Prompt` is over.
     TurnEnded { stop: StopReason },
+    /// Background command `id`, started by tool call `call`, has ended:
+    /// `command` exited with `exit`, and `output` holds its last lines. Sent
+    /// only between turns; the model hears of it with the next prompt.
+    CommandFinished {
+        id: u64,
+        call: u64,
+        command: String,
+        exit: Exit,
+        output: String,
+    },
     /// What a resumed session showed before, in order; sent after
     /// `ContextLimit`, only when there is something.
     #[serde(skip)]
@@ -71,10 +81,20 @@ pub enum Change {
         old_text: Option<String>,
         new_text: String,
     },
-    /// Run `command` in the platform shell, in the working directory.
-    RunCommand { command: String },
+    /// Run `command` in the platform shell, in the working directory; in
+    /// the background, so the turn goes on without waiting for it, when
+    /// `background` is set.
+    RunCommand {
+        command: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        background: bool,
+    },
     /// Call the MCP tool `tool` with `args`, the JSON text the model sent.
     CallTool { tool: String, args: String },
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 /// How a tool call ended.
@@ -253,7 +273,10 @@ mod tests {
         same(
             Event::ApprovalRequested {
                 id: 1,
-                change: Change::RunCommand { command: text() },
+                change: Change::RunCommand {
+                    command: text(),
+                    background: false,
+                },
             },
             json!({"type": "approval_requested", "id": 1, "change": {"type": "run_command", "command": "hi"}}),
         );
@@ -285,6 +308,17 @@ mod tests {
             },
             json!({"type": "turn_ended", "stop": "end_turn"}),
         );
+        same(
+            Event::CommandFinished {
+                id: 1,
+                call: 4,
+                command: "make".into(),
+                exit: Exit::Code(0),
+                output: "ok".into(),
+            },
+            json!({"type": "command_finished", "id": 1, "call": 4, "command": "make",
+                "exit": {"type": "code", "value": 0}, "output": "ok"}),
+        );
     }
 
     #[test]
@@ -300,8 +334,16 @@ mod tests {
         same(
             Change::RunCommand {
                 command: "ls".into(),
+                background: false,
             },
             json!({"type": "run_command", "command": "ls"}),
+        );
+        same(
+            Change::RunCommand {
+                command: "make".into(),
+                background: true,
+            },
+            json!({"type": "run_command", "command": "make", "background": true}),
         );
         same(
             Change::CallTool {

@@ -74,13 +74,35 @@ async fn run(
 
     let mut history = saved.history;
     let mut last_call = 0;
+    // Background commands that ended since the last prompt, for the model.
+    let mut notices = Vec::new();
+    let mut finished = agent.background.receiver().expect("the session's receiver");
 
-    while let Some(command) = commands.recv().await {
+    loop {
+        // Between turns only: a command that ends during a turn is reported
+        // after it.
+        let command = tokio::select! {
+            biased;
+            Some(id) = finished.recv() => {
+                if let Some(finished) = agent.background.finished(id) {
+                    notices.push(finished.notice());
+                    if events.send(finished.event()).await.is_err() {
+                        return;
+                    }
+                }
+                continue;
+            }
+            command = commands.recv() => match command {
+                Some(command) => command,
+                None => return,
+            },
+        };
         match command {
             Command::Prompt { text } => {
                 let mut record = Turn::new(text.clone());
                 let before = history.len();
-                history.push(ChatCompletionRequestMessage::User(text.into()));
+                let input = with_notices(std::mem::take(&mut notices), text);
+                history.push(ChatCompletionRequestMessage::User(input.into()));
                 let result = turn(
                     &agent,
                     &mut history,
@@ -119,6 +141,18 @@ async fn run(
             Command::Cancel | Command::Approval { .. } | Command::Answer { .. } => {}
         }
     }
+}
+
+/// The user message for prompt `text`: the notices of background commands
+/// that ended first, then the prompt.
+fn with_notices(notices: Vec<String>, text: String) -> String {
+    if notices.is_empty() {
+        return text;
+    }
+    let mut input = notices.join("\n\n");
+    input.push_str("\n\n");
+    input.push_str(&text);
+    input
 }
 
 /// Run a turn while still serving commands: `Cancel` stops it, approvals and

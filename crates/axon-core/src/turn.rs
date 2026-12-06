@@ -18,6 +18,7 @@ use futures::StreamExt;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::background::Background;
 use crate::mcp::Mcp;
 use crate::model::{Delta, ModelClient, RequestPause, ToolCall, ToolCalls};
 use crate::tools::{self, Action, Printed, Seen};
@@ -59,6 +60,8 @@ pub(crate) struct Agent {
     pub(crate) request_pause: RequestPause,
     /// Each file's content hash as the model last read or wrote it.
     pub(crate) seen: Mutex<HashMap<PathBuf, u64>>,
+    /// Commands started in the background, running on across turns.
+    pub(crate) background: Background,
 }
 
 impl Agent {
@@ -294,12 +297,28 @@ impl Agent {
                         },
                     }
                 }
+                Ok(Action::Run(run)) if run.background() => {
+                    match asking.ask(run.change(), events).await? {
+                        Some(true) => match self.background.start(&run, &self.cwd, id) {
+                            Ok(number) => Outcome::output(format!(
+                                "Started in the background as command {number}. See its output \
+                                 with command_output; you'll be told when it ends."
+                            )),
+                            Err(error) => Outcome::failed(error),
+                        },
+                        answer => Outcome::not_approved(answer),
+                    }
+                }
                 Ok(Action::Run(run)) => match asking.ask(run.change(), events).await? {
                     Some(true) => match run.execute(&self.cwd, asking.cancel).await {
                         Ok((printed, exit)) => Outcome::command(printed, exit),
                         Err(error) => Outcome::failed(error),
                     },
                     answer => Outcome::not_approved(answer),
+                },
+                Ok(Action::CommandOutput { id, from }) => match self.background.output(id, from) {
+                    Ok(output) => Outcome::output(output),
+                    Err(error) => Outcome::failed(error),
                 },
                 Ok(Action::Ask { question }) => match asking.question(question, events).await? {
                     Some(Some(answer)) => Outcome::output(answer),
@@ -1236,7 +1255,8 @@ mod tests {
                 Event::ApprovalRequested {
                     id: 1,
                     change: Change::RunCommand {
-                        command: "cat notes.txt; exit 2".into()
+                        command: "cat notes.txt; exit 2".into(),
+                        background: false,
                     }
                 },
                 finished(
@@ -1254,6 +1274,127 @@ mod tests {
             sent_messages(&server).await[1][2]["content"],
             "remember the milk\n[exit code 2]"
         );
+    }
+
+    /// The next event, which must come within 5 s.
+    async fn next_event(handle: &mut SessionHandle) -> Event {
+        tokio::time::timeout(Duration::from_secs(5), handle.events.recv())
+            .await
+            .expect("an event")
+            .unwrap()
+    }
+
+    const STARTED: &str = "Started in the background as command 1. See its output with \
+        command_output; you'll be told when it ends.";
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_background_command_runs_on_after_the_turn_and_the_next_prompt_hears_of_its_end() {
+        let (server, _dir, mut handle) = session_with_notes(25).await;
+        let command = "sleep 0.5; cat notes.txt; exit 1";
+        let args = json!({"command": command, "background": true}).to_string();
+        respond(&server, tool_calls(&[("c1", "run_command", &args)])).await;
+        respond(&server, reply(&["On it."])).await;
+
+        let events = prompt_answering(&mut handle, "build it", Some(true)).await;
+
+        assert_eq!(
+            events[1..],
+            [
+                Event::ApprovalRequested {
+                    id: 1,
+                    change: Change::RunCommand {
+                        command: command.into(),
+                        background: true,
+                    }
+                },
+                finished(1, ToolResult::Output(STARTED.into())),
+                delta("On it."),
+                end(StopReason::EndTurn),
+            ]
+        );
+        assert_eq!(
+            next_event(&mut handle).await,
+            Event::CommandFinished {
+                id: 1,
+                call: 1,
+                command: command.into(),
+                exit: Exit::Code(1),
+                output: "remember the milk".into(),
+            }
+        );
+
+        respond(&server, reply(&["It failed."])).await;
+        prompt(&mut handle, "and?").await;
+        let sent = &sent_messages(&server).await[2];
+        let notice = format!(
+            "[Background command 1 (`{command}`) exited with code 1 after 0s. Its last lines:\n\
+             remember the milk\nSee all of it with command_output.]\n\nand?"
+        );
+        assert_eq!(sent.as_array().unwrap().last().unwrap()["content"], notice);
+
+        // Told once: the prompt after that has no notice.
+        respond(&server, reply(&["Ok."])).await;
+        prompt(&mut handle, "thanks").await;
+        let sent = &sent_messages(&server).await[3];
+        assert_eq!(
+            sent.as_array().unwrap().last().unwrap()["content"],
+            "thanks"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_background_command_that_ends_during_a_turn_is_reported_after_it() {
+        let (server, _dir, mut handle) = session_with_notes(25).await;
+        let args = r#"{"command":"echo quick","background":true}"#;
+        respond(&server, tool_calls(&[("c1", "run_command", args)])).await;
+        respond(
+            &server,
+            reply(&["Started."]).set_delay(Duration::from_millis(500)),
+        )
+        .await;
+
+        let events = prompt_answering(&mut handle, "go", Some(true)).await;
+
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::CommandFinished { .. })),
+            "{events:?}"
+        );
+        assert_eq!(events.last(), Some(&end(StopReason::EndTurn)));
+        assert!(matches!(
+            next_event(&mut handle).await,
+            Event::CommandFinished { id: 1, .. }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_model_sees_a_running_background_commands_output() {
+        let (server, _dir, mut handle) = session_with_notes(25).await;
+        let args = r#"{"command":"echo one; sleep 30","background":true}"#;
+        respond(&server, tool_calls(&[("c1", "run_command", args)])).await;
+        respond(
+            &server,
+            tool_calls(&[("c2", "command_output", r#"{"id":1}"#)])
+                .set_delay(Duration::from_millis(300)),
+        )
+        .await;
+        respond(&server, reply(&["It's running."])).await;
+
+        let events = prompt_answering(&mut handle, "go", Some(true)).await;
+
+        assert_eq!(events.last(), Some(&end(StopReason::EndTurn)));
+        assert_eq!(
+            sent_messages(&server).await[2][4]["content"],
+            "`echo one; sleep 30`: running for 0s; lines 1-1 of 1. Next, from 2.\none"
+        );
+        // The session ends (killing it) without reporting it.
+        drop(handle.commands);
+        let rest = tokio::time::timeout(Duration::from_secs(5), handle.events.recv()).await;
+        assert_eq!(rest.unwrap(), None);
     }
 
     #[cfg(unix)]

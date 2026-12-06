@@ -511,6 +511,7 @@ mod tests {
                         id: 2,
                         change: Change::RunCommand {
                             command: "ls".into(),
+                            background: false,
                         },
                     },
                     finished(2, command(Exit::Code(1))),

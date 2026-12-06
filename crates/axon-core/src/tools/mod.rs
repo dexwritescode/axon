@@ -8,7 +8,7 @@ mod shell;
 mod walk;
 mod write;
 
-pub(crate) use shell::{Printed, Run};
+pub(crate) use shell::{Printed, Run, Sink};
 pub(crate) use write::Write;
 
 use std::fs;
@@ -93,7 +93,10 @@ pub(crate) fn schemas() -> Vec<ChatCompletionTools> {
             &format!(
                 "Run a command with {} in the working directory. The user approves every command. \
                  stdin is closed; stdout and stderr come back together, capped at {} KB (the first {} KB \
-                 and the last {} KB). Background jobs are killed when the command exits.",
+                 and the last {} KB). Background jobs are killed when the command exits. \
+                 With background: true, it starts the command and returns at once, so you can go on; \
+                 it runs with no timeout until it exits or the session ends. See its output meanwhile \
+                 with command_output; when it ends, you are told before the user's next message.",
                 shell::SHELL,
                 (shell::HEAD_BYTES + shell::TAIL_BYTES) / 1024,
                 shell::HEAD_BYTES / 1024,
@@ -107,9 +110,23 @@ pub(crate) fn schemas() -> Vec<ChatCompletionTools> {
                         "Seconds before the command is killed, 1 to {}; defaults to {}",
                         shell::MAX_TIMEOUT_SECS,
                         shell::DEFAULT_TIMEOUT_SECS
-                    )}
+                    )},
+                    "background": {"type": "boolean", "description": "Run it in the background, for commands that take long (builds, test suites, flashing); defaults to false"}
                 },
                 "required": ["command"]
+            }),
+        ),
+        schema(
+            "command_output",
+            "How a background command (started by run_command with background: true) is doing, \
+             and what it printed, by line. Use from to see only the lines since you last looked.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer", "description": "The background command's number"},
+                    "from": {"type": "integer", "description": "The first line to show, from 1; defaults to the first line kept"}
+                },
+                "required": ["id"]
             }),
         ),
         schema(
@@ -139,11 +156,15 @@ pub(crate) fn schemas() -> Vec<ChatCompletionTools> {
 }
 
 /// The schemas of the tools in `names`, in the usual order; all of them
-/// when `names` is None.
+/// when `names` is None. `command_output` comes with `run_command`.
 pub(crate) fn enabled(names: Option<&[String]>) -> Vec<ChatCompletionTools> {
     let mut tools = schemas();
     if let Some(names) = names {
-        tools.retain(|tool| names.iter().any(|name| name == self::name(tool)));
+        let named = |name: &str| names.iter().any(|named| named == name);
+        tools.retain(|tool| match self::name(tool) {
+            "command_output" => named("run_command"),
+            name => named(name),
+        });
     }
     tools
 }
@@ -180,6 +201,9 @@ pub(crate) enum Action {
     Run(Run),
     /// `ask_user`: the user is asked `question`.
     Ask { question: String },
+    /// `command_output`: background command `id`'s state and output, from
+    /// line `from`.
+    CommandOutput { id: u64, from: Option<usize> },
 }
 
 /// Run a tool call inside `cwd`: what it produced, or an error message for the model.
@@ -198,6 +222,7 @@ pub(crate) fn run(cwd: &Path, name: &str, args: &str) -> Result<Action, String> 
         "edit_file" => write::edit_file(cwd, &args).map(Action::Write),
         "run_command" => shell::run_command(&args).map(Action::Run),
         "ask_user" => ask(&args),
+        "command_output" => command_output(&args),
         _ => Err(format!("unknown tool: {name}")),
     }
 }
@@ -209,6 +234,14 @@ fn ask(args: &Value) -> Result<Action, String> {
         }),
         _ => Err("question must be a non-empty string".into()),
     }
+}
+
+fn command_output(args: &Value) -> Result<Action, String> {
+    let id = optional_usize(args, "id")?.ok_or("id is required")?;
+    Ok(Action::CommandOutput {
+        id: id as u64,
+        from: optional_usize(args, "from")?,
+    })
 }
 
 fn optional_usize(args: &Value, name: &str) -> Result<Option<usize>, String> {
@@ -324,6 +357,24 @@ mod tests {
             ["read_file", "grep"]
         );
         assert!(enabled(Some(&[])).is_empty());
+        assert_eq!(
+            names(enabled(Some(&["run_command".into()]))),
+            ["run_command", "command_output"]
+        );
+        assert!(enabled(Some(&["command_output".into()])).is_empty());
+    }
+
+    #[test]
+    fn command_output_needs_an_id() {
+        let output = |args| run(Path::new("."), "command_output", args);
+        assert_eq!(
+            output(r#"{"id": 2, "from": 5}"#),
+            Ok(Action::CommandOutput {
+                id: 2,
+                from: Some(5)
+            })
+        );
+        assert_eq!(output("{}"), Err("id is required".into()));
     }
 
     #[test]

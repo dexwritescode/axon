@@ -110,6 +110,7 @@ pub(crate) fn agent(server: &MockServer, cwd: &Path) -> Agent {
         max_requests: 25,
         request_pause: RequestPause::Fixed(Duration::ZERO),
         seen: Default::default(),
+        background: Default::default(),
     }
 }
 
