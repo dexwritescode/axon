@@ -37,7 +37,9 @@ Simple first: one summary, between prompts, when the history gets near the limit
 
 - Before each prompt, if the history is over **75 %** of the context limit. 75 % leaves room for
   the summary request itself (the history plus a short instruction) and its answer.
-- Only when the limit is known (`ContextLimit`). Otherwise nothing changes.
+- Only when the limit is known (`ContextLimit`). Otherwise nothing changes. axon asks the server
+  for it when the session starts, again before each prompt (a model reloaded at another size), and
+  right after a model request while it's still unknown (a model the server loads on demand).
 - Not during a turn. A turn that overflows still fails, as today; compacting between a turn's
   requests is the next iteration.
 
@@ -92,6 +94,9 @@ Simple first: one summary, between prompts, when the history gets near the limit
 - A turn that takes the history from under 75 % to nearly 100 % at once (a big tool output) leaves
   no room for the summary request's answer. It then fails before every prompt, as an error, until
   the history is shorter; shortening old tool output first (below) is the way out.
+- A model reloaded smaller than the history (64k to 8k with 20k of history): the summary request
+  doesn't fit either, so compaction fails before every prompt. To fix with the next iterations
+  (summarize only the newest part that fits, or shorten old tool output first).
 - Ollama's usage may leave out a cached prefix, so its sizes may read low (not checked).
 - The summary request sends the history's tool calls with no tools offered. LM Studio and qwen
   accept that (checked live); a strict server could reject it.
