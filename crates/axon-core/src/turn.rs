@@ -302,7 +302,8 @@ impl Agent {
                         Some(true) => match self.background.start(&run, &self.cwd, id) {
                             Ok(number) => Outcome::output(format!(
                                 "Started in the background as command {number}. See its output \
-                                 with command_output; you'll be told when it ends."
+                                 with command_output; you'll be told when it ends, unless you \
+                                 stop it with stop_command."
                             )),
                             Err(error) => Outcome::failed(error),
                         },
@@ -319,6 +320,14 @@ impl Agent {
                 Ok(Action::CommandOutput { id, from }) => match self.background.output(id, from) {
                     Ok(output) => Outcome::output(output),
                     Err(error) => Outcome::failed(error),
+                },
+                // On cancel the command still dies: its stop token is cancelled.
+                Ok(Action::StopCommand { id }) => tokio::select! {
+                    stopped = self.background.stop(id) => match stopped {
+                        Ok(output) => Outcome::output(output),
+                        Err(error) => Outcome::failed(error),
+                    },
+                    _ = asking.cancel.cancelled() => Outcome::cancelled(),
                 },
                 Ok(Action::Ask { question }) => match asking.question(question, events).await? {
                     Some(Some(answer)) => Outcome::output(answer),
@@ -1285,7 +1294,7 @@ mod tests {
     }
 
     const STARTED: &str = "Started in the background as command 1. See its output with \
-        command_output; you'll be told when it ends.";
+        command_output; you'll be told when it ends, unless you stop it with stop_command.";
 
     #[cfg(unix)]
     #[tokio::test]
@@ -1425,6 +1434,41 @@ mod tests {
         drop(handle.commands);
         let rest = tokio::time::timeout(Duration::from_secs(5), handle.events.recv()).await;
         assert_eq!(rest.unwrap(), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stopped_background_command_is_not_reported_again() {
+        let (server, _dir, mut handle) = session_with_notes(25).await;
+        let args = r#"{"command":"echo one; sleep 30","background":true}"#;
+        respond(&server, tool_calls(&[("c1", "run_command", args)])).await;
+        respond(
+            &server,
+            tool_calls(&[("c2", "stop_command", r#"{"id":1}"#)])
+                .set_delay(Duration::from_millis(300)),
+        )
+        .await;
+        respond(&server, reply(&["Stopped it."])).await;
+
+        let events = prompt_answering(&mut handle, "go, then stop", Some(true)).await;
+
+        assert_eq!(events.last(), Some(&end(StopReason::EndTurn)));
+        let stopped = sent_messages(&server).await[2][4]["content"].clone();
+        let stopped = stopped.as_str().unwrap();
+        assert!(
+            stopped.starts_with("Stopped background command 1 (`echo one; sleep 30`) after "),
+            "{stopped}"
+        );
+        assert!(stopped.ends_with("s. Its last lines:\none"), "{stopped}");
+        let late = tokio::time::timeout(Duration::from_millis(500), handle.events.recv()).await;
+        assert!(late.is_err(), "nothing told between turns: {late:?}");
+        respond(&server, reply(&["Ok."])).await;
+        prompt(&mut handle, "thanks").await;
+        let sent = &sent_messages(&server).await[3];
+        assert_eq!(
+            sent.as_array().unwrap().last().unwrap()["content"],
+            "thanks"
+        );
     }
 
     #[cfg(unix)]

@@ -488,7 +488,7 @@ fn kind(name: &str) -> ToolKind {
         "read_file" => ToolKind::Read,
         "list_dir" | "grep" | "find" => ToolKind::Search,
         "write_file" | "edit_file" => ToolKind::Edit,
-        "run_command" => ToolKind::Execute,
+        "run_command" | "stop_command" => ToolKind::Execute,
         _ => ToolKind::Other,
     }
 }

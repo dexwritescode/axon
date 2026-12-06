@@ -292,5 +292,12 @@ async fn a_signal_kills_the_background_commands_on_the_way_out() {
         .unwrap();
 
     assert_eq!(status.code(), Some(143));
-    assert!(!alive(&pid), "background command {pid} still runs");
+    // The killed shell may linger as a zombie until it's reaped.
+    let gone = tokio::time::timeout(Duration::from_secs(5), async {
+        while alive(&pid) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(gone.is_ok(), "background command {pid} still runs");
 }
