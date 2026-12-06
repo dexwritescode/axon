@@ -6,8 +6,9 @@ over ACP against qwen at 8192 tokens: a ~7.2k-token first message made the next 
 definitions); the summary kept the board serial from that message, and qwen answered questions
 about it afterwards. The TUI showed `context compacted · 7.2k → 1.8k tokens` on resume (before the
 estimate counted the tools).
-Not tried in BUDDY by voice. **TODO:** "Measure input tokens per request",
-"Context strategies" and "`/compact`" in `todo.md`; BUDDY's `TODO.md` (after item 6).
+Tried in BUDDY by voice 2026-12-06 (qwen at its 8192-token limit): three files shown, then the next
+prompt compacted 7368 → about 1789 tokens and qwen still knew the first file. The next steps
+(Later iterations below, context strategies, `/compact` in the TUI) are tracked as issues.
 
 ## Why
 
