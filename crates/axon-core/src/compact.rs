@@ -126,7 +126,7 @@ impl Agent {
                 Delta::Truncated => bail!("the summary was cut off at the token limit"),
                 Delta::TimedOut(limit) => {
                     bail!(
-                        "the summary took over {} s, the time limit",
+                        "the summary took over {} s (AXON_REQUEST_TIMEOUT_SECS)",
                         limit.as_secs()
                     )
                 }

@@ -122,8 +122,12 @@ impl Agent {
             if reply.cancelled || reply.truncated || reply.timed_out.is_some() {
                 // Even when empty, so the next prompt doesn't follow a user message.
                 history.push(assistant_message(reply.text, &[])?);
+                // Cut off at the token limit, then timed out waiting for the
+                // stream's end: it's the token limit that stopped it.
                 let stop = if reply.cancelled {
                     StopReason::Cancelled
+                } else if reply.truncated {
+                    StopReason::MaxTokens
                 } else if let Some(limit) = reply.timed_out {
                     let message = format!(
                         "stopped: the model's reply took over {} s (AXON_REQUEST_TIMEOUT_SECS)",
@@ -132,7 +136,7 @@ impl Agent {
                     events.send(Event::Error { message }).await?;
                     StopReason::EndTurn
                 } else {
-                    StopReason::MaxTokens
+                    unreachable!("one of the three ended the reply")
                 };
                 return Ok(stop);
             }
@@ -857,10 +861,10 @@ mod tests {
     async fn a_reply_past_the_time_limit_ends_the_turn_and_keeps_its_tool_calls() {
         let server = MockServer::start().await;
         respond(&server, tool_calls(&[("c", "list_dir", "{}")])).await;
-        respond(&server, reply(&["late"]).set_delay(Duration::from_secs(3))).await;
+        respond(&server, reply(&["late"]).set_delay(Duration::from_secs(10))).await;
         respond(&server, reply(&["ok"])).await;
         let dir = TempDir::new().unwrap();
-        let limit = Duration::from_millis(300);
+        let limit = Duration::from_secs(1);
         let mut handle =
             spawn_started(crate::test_support::agent_timed(&server, dir.path(), limit)).await;
 
@@ -868,7 +872,7 @@ mod tests {
         let events = prompt(&mut handle, "list").await;
 
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            started.elapsed() < Duration::from_secs(5),
             "{:?}",
             started.elapsed()
         );
@@ -876,7 +880,7 @@ mod tests {
             panic!("no error at the end: {events:?}");
         };
         assert!(
-            message.starts_with("stopped: the model's reply took over 0 s"),
+            message.starts_with("stopped: the model's reply took over 1 s"),
             "{message}"
         );
         assert_eq!(ended, &end(StopReason::EndTurn));

@@ -99,7 +99,6 @@ pub(crate) fn tool_calls(calls: &[(&str, &str, &str)]) -> ResponseTemplate {
     sse(&chunks)
 }
 
-/// An agent talking to `server`, working in `cwd`.
 /// Like `agent`, its requests limited to `limit` each.
 pub(crate) fn agent_timed(server: &MockServer, cwd: &Path, limit: Duration) -> Agent {
     Agent {
@@ -111,6 +110,7 @@ pub(crate) fn agent_timed(server: &MockServer, cwd: &Path, limit: Duration) -> A
     }
 }
 
+/// An agent talking to `server`, working in `cwd`.
 pub(crate) fn agent(server: &MockServer, cwd: &Path) -> Agent {
     let cwd = cwd.canonicalize().unwrap();
     Agent {

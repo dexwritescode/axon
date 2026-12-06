@@ -241,6 +241,8 @@ impl ModelClient {
 }
 
 /// `deltas` until `at`, when it is dropped and `TimedOut(limit)` ends it.
+/// The deadline is checked first: a client reading slower than the server
+/// streams always finds a delta ready, which mustn't put the deadline off.
 fn until(
     at: Instant,
     limit: Duration,
@@ -251,8 +253,8 @@ fn until(
         let (mut deltas, mut sleep) = state?;
         tokio::select! {
             biased;
-            delta = deltas.next() => delta.map(|delta| (delta, Some((deltas, sleep)))),
             _ = &mut sleep => Some((Ok(Delta::TimedOut(limit)), None)),
+            delta = deltas.next() => delta.map(|delta| (delta, Some((deltas, sleep)))),
         }
     })
 }
@@ -498,6 +500,22 @@ mod tests {
             .await;
 
         assert_eq!(got, [r#"Text("Hmm")"#, "TimedOut(100ms)"]);
+    }
+
+    #[tokio::test]
+    async fn deltas_always_ready_dont_put_off_the_time_limit() {
+        let limit = Duration::from_millis(100);
+        let deltas = stream::repeat_with(|| Ok(Delta::Text("again".into())));
+
+        let got: Vec<_> = until(Instant::now() + limit, limit, deltas)
+            .then(|delta| async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                delta.unwrap()
+            })
+            .collect()
+            .await;
+
+        assert!(matches!(got.last(), Some(Delta::TimedOut(_))));
     }
 
     #[tokio::test]

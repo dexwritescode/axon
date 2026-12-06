@@ -567,15 +567,14 @@ mod tests {
         respond(&server, reply_using(&["Buy milk."], 900)).await;
         respond(
             &server,
-            reply(&["The user"]).set_delay(Duration::from_secs(3)),
+            reply(&["The user"]).set_delay(Duration::from_secs(10)),
         )
         .await;
         respond(&server, reply(&["Milk."])).await;
         let root = tempfile::tempdir().unwrap();
         let cwd = tempfile::tempdir().unwrap();
         let store = Store::new(root.path(), cwd.path(), "test-model");
-        let agent =
-            crate::test_support::agent_timed(&server, cwd.path(), Duration::from_millis(300));
+        let agent = crate::test_support::agent_timed(&server, cwd.path(), Duration::from_secs(1));
         let mut handle = spawn_limited(agent, 1000, store, ()).await;
         prompt(&mut handle, "what do I need?").await;
 
@@ -585,7 +584,7 @@ mod tests {
             panic!("no error first: {events:?}");
         };
         assert!(
-            message.ends_with("the summary took over 0 s, the time limit"),
+            message.ends_with("the summary took over 1 s (AXON_REQUEST_TIMEOUT_SECS)"),
             "{message}"
         );
         assert_eq!(events[1..], [delta("Milk."), end(StopReason::EndTurn)]);
