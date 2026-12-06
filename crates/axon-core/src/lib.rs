@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use axon_protocol::{McpServer, Resume, SessionError, SessionFactory, SessionHandle};
+use context::Context;
 use model::ModelClient;
 use store::Store;
 use turn::Agent;
@@ -163,8 +164,14 @@ impl SessionFactory for CoreFactory {
                 seen: Default::default(),
                 background: Default::default(),
                 used: Default::default(),
+                context: Context::new(Box::new(move || {
+                    let (http, base_url) = (http.clone(), base_url.clone());
+                    let (api_key, model) = (api_key.clone(), model.clone());
+                    Box::pin(async move {
+                        context::discover(&http, backend, &base_url, &api_key, &model).await
+                    })
+                })),
             },
-            async move { context::discover(&http, backend, &base_url, &api_key, &model).await },
             mcp,
             store,
             saved,

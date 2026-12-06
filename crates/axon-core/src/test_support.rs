@@ -11,6 +11,7 @@ use axon_protocol::{Command, Event, SessionHandle, StopReason};
 use tokio::sync::mpsc;
 
 use crate::backend::Backend;
+use crate::context::Context;
 use crate::mcp::Started;
 use crate::model::{ModelClient, ModelConfig, RequestPause};
 use crate::store::{Saved, Store};
@@ -124,6 +125,7 @@ pub(crate) fn agent(server: &MockServer, cwd: &Path) -> Agent {
         seen: Default::default(),
         background: Default::default(),
         used: Default::default(),
+        context: Context::fixed(None),
     }
 }
 
@@ -146,7 +148,7 @@ pub(crate) async fn spawn_saving(
 ) -> SessionHandle {
     spawn_mcp_saving(
         agent,
-        None,
+        Context::fixed(None),
         async { Started::default() },
         store,
         saved,
@@ -163,7 +165,21 @@ pub(crate) async fn spawn_limited(
     keep: impl Send + 'static,
 ) -> SessionHandle {
     let mcp = async { Started::default() };
-    spawn_mcp_saving(agent, Some(limit), mcp, store, Saved::default(), keep).await
+    let context = Context::fixed(Some(limit));
+    spawn_mcp_saving(agent, context, mcp, store, Saved::default(), keep).await
+}
+
+/// Like `spawn_saving`, the server giving `answers` for the context size in
+/// turn: at the start, before each turn, and after a request while unknown.
+pub(crate) async fn spawn_asking(
+    agent: Agent,
+    answers: &[Option<u64>],
+    store: Store,
+    keep: impl Send + 'static,
+) -> SessionHandle {
+    let mcp = async { Started::default() };
+    let context = Context::answering(answers);
+    spawn_mcp_saving(agent, context, mcp, store, Saved::default(), keep).await
 }
 
 /// A 200 SSE response streaming these text deltas, then the request's
@@ -189,12 +205,20 @@ pub(crate) async fn spawn_mcp(
 ) -> SessionHandle {
     let root = tempfile::tempdir().unwrap();
     let store = Store::new(root.path(), &agent.cwd, "test-model");
-    spawn_mcp_saving(agent, None, mcp, store, Saved::default(), root).await
+    spawn_mcp_saving(
+        agent,
+        Context::fixed(None),
+        mcp,
+        store,
+        Saved::default(),
+        root,
+    )
+    .await
 }
 
 async fn spawn_mcp_saving(
-    agent: Agent,
-    limit: Option<u64>,
+    mut agent: Agent,
+    context: Context,
     mcp: impl Future<Output = Started> + Send + 'static,
     store: Store,
     saved: Saved,
@@ -204,10 +228,14 @@ async fn spawn_mcp_saving(
         id,
         commands,
         events: mut all,
-    } = crate::session::spawn(agent, async move { limit }, mcp, store, saved);
-    assert_eq!(
-        all.recv().await,
-        Some(Event::ContextLimit { tokens: limit })
+    } = {
+        agent.context = context;
+        crate::session::spawn(agent, mcp, store, saved)
+    };
+    let first = all.recv().await;
+    assert!(
+        matches!(first, Some(Event::ContextLimit { .. })),
+        "{first:?}"
     );
     let (tx, events) = mpsc::channel(crate::session::EVENT_BUFFER);
     tokio::spawn(async move {

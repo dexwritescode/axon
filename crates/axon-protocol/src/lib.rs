@@ -26,7 +26,7 @@ pub enum Command {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
-    /// The model's context size in tokens, as the server reports it; None when it doesn't. Always the session's first event.
+    /// The model's context size in tokens, as the server reports it; None when it doesn't. Always the session's first event, and sent again when the server reports a new size (the model loaded on the first request, or reloaded).
     ContextLimit { tokens: Option<u64> },
     /// The history was replaced by the model's summary of it, before the
     /// turn: about `before` tokens, then `after` (estimated).

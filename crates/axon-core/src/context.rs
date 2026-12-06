@@ -1,9 +1,73 @@
 //! Discover the model's loaded context size from the inference server.
 
+use std::sync::Mutex;
+
+use futures::future::BoxFuture;
 use reqwest::Client;
 use serde_json::Value;
 
 use crate::backend::Backend;
+
+/// Asks the server for the model's context size; None when it doesn't say.
+pub(crate) type Probe = Box<dyn Fn() -> BoxFuture<'static, Option<u64>> + Send + Sync>;
+
+/// The model's context size as last found. Asked again when it may have
+/// changed: the model loaded on the first request, or reloaded at another
+/// size.
+pub(crate) struct Context {
+    probe: Probe,
+    limit: Mutex<Option<u64>>,
+}
+
+impl Context {
+    pub(crate) fn new(probe: Probe) -> Self {
+        Self {
+            probe,
+            limit: Mutex::new(None),
+        }
+    }
+
+    /// One that never asks: `limit` for good.
+    #[cfg(test)]
+    pub(crate) fn fixed(limit: Option<u64>) -> Self {
+        Self {
+            probe: Box::new(|| Box::pin(async { None })),
+            limit: Mutex::new(limit),
+        }
+    }
+
+    /// One whose server gives `answers` in turn, then the last one again.
+    #[cfg(test)]
+    pub(crate) fn answering(answers: &[Option<u64>]) -> Self {
+        let answers = std::sync::Arc::new(Mutex::new(answers.to_vec()));
+        Self::new(Box::new(move || {
+            let answers = answers.clone();
+            Box::pin(async move {
+                let mut answers = answers.lock().expect("answers lock");
+                if answers.len() > 1 {
+                    answers.remove(0)
+                } else {
+                    answers.first().copied().flatten()
+                }
+            })
+        }))
+    }
+
+    pub(crate) fn limit(&self) -> Option<u64> {
+        *self.limit.lock().expect("limit lock")
+    }
+
+    /// Ask the server again; the new size when it changed. When the server
+    /// says nothing, the last size is kept.
+    pub(crate) async fn ask(&self) -> Option<u64> {
+        let found = (self.probe)().await?;
+        let mut limit = self.limit.lock().expect("limit lock");
+        (*limit != Some(found)).then(|| {
+            *limit = Some(found);
+            found
+        })
+    }
+}
 
 /// Asks the server for the size, each backend in its own way; None when it
 /// doesn't say, or when the backend has no way to ask.
