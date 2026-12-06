@@ -174,3 +174,123 @@ async fn a_broken_mcp_file_fails_new_session_with_a_message_naming_it() {
         "{error}"
     );
 }
+
+/// A signal ends axon as closing stdin does: the commands it started are
+/// killed, not left running.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_signal_kills_the_background_commands_on_the_way_out() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let server = MockServer::start().await;
+    let call = json!({"tool_calls": [{"index": 0, "id": "c1", "type": "function",
+        "function": {"name": "run_command",
+            "arguments": "{\"command\":\"echo $$ > pid; sleep 300\",\"background\":true}"}}]});
+    for response in [
+        stream(&[call], "tool_calls"),
+        stream(&[json!({"content": "On it."})], "stop"),
+    ] {
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(response)
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+    }
+    let work = tempfile::tempdir().unwrap();
+    let sessions = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let mut axon = tokio::process::Command::new(env!("CARGO_BIN_EXE_axon"))
+        .arg("acp")
+        .env("AXON_BACKEND", "openai")
+        .env("OPENAI_BASE_URL", format!("{}/v1", server.uri()))
+        .env("AXON_MODEL", "m")
+        .env("AXON_SESSIONS_DIR", sessions.path())
+        .env("HOME", home.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = axon.stdin.take().unwrap();
+    let mut lines = BufReader::new(axon.stdout.take().unwrap()).lines();
+    let cwd = work.path().canonicalize().unwrap();
+    let initialize = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}});
+    stdin
+        .write_all(format!("{initialize}\n").as_bytes())
+        .await
+        .unwrap();
+
+    // Open a session, prompt, allow the command, wait for the turn.
+    let turn = async {
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let message: Value = serde_json::from_str(&line).unwrap();
+            let reply = if message["id"] == 1 {
+                json!({"jsonrpc": "2.0", "id": 2, "method": "session/new",
+                    "params": {"cwd": cwd, "mcpServers": []}})
+            } else if message["id"] == 2 {
+                json!({"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": {
+                    "sessionId": message["result"]["sessionId"],
+                    "prompt": [{"type": "text", "text": "run it"}]}})
+            } else if message["method"] == "session/request_permission" {
+                let allow = message["params"]["options"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|o| o["kind"] == "allow_once")
+                    .unwrap()["optionId"]
+                    .clone();
+                json!({"jsonrpc": "2.0", "id": message["id"], "result":
+                    {"outcome": {"outcome": "selected", "optionId": allow}}})
+            } else if message["id"] == 3 {
+                return message["result"]["stopReason"].clone();
+            } else {
+                continue;
+            };
+            stdin
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        Value::Null
+    };
+    let stop = tokio::time::timeout(Duration::from_secs(30), turn)
+        .await
+        .expect("timed out");
+    assert_eq!(stop, "end_turn");
+    let pid_file = work.path().join("pid");
+    let pid = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(pid) = std::fs::read_to_string(&pid_file)
+                && !pid.trim().is_empty()
+            {
+                return pid.trim().to_string();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the command didn't start");
+    let alive = |pid: &str| {
+        std::process::Command::new("kill")
+            .args(["-0", pid])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    };
+    assert!(alive(&pid));
+
+    let axon_pid = axon.id().unwrap().to_string();
+    std::process::Command::new("kill")
+        .args(["-TERM", &axon_pid])
+        .status()
+        .unwrap();
+    let status = tokio::time::timeout(Duration::from_secs(10), axon.wait())
+        .await
+        .expect("axon didn't exit")
+        .unwrap();
+
+    assert_eq!(status.code(), Some(143));
+    assert!(!alive(&pid), "background command {pid} still runs");
+}

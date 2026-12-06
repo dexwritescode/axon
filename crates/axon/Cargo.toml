@@ -11,7 +11,7 @@ axon-acp.workspace = true
 axon-protocol.workspace = true
 axon-tui.workspace = true
 anyhow.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
 
 [dev-dependencies]
 agent-client-protocol = { workspace = true, features = ["process"] }
