@@ -3,6 +3,7 @@
 //! nothing about any frontend.
 
 mod backend;
+mod background;
 mod context;
 mod jail;
 #[cfg(test)]
@@ -159,6 +160,7 @@ impl SessionFactory for CoreFactory {
                 max_requests: MAX_TURN_REQUESTS,
                 request_pause: self.config.request_pause,
                 seen: Default::default(),
+                background: Default::default(),
             },
             async move { context::discover(&http, backend, &base_url, &api_key, &model).await },
             mcp,

@@ -14,7 +14,7 @@ use serde_json::Value;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use super::{optional_usize, required_str};
+use super::{optional_bool, optional_usize, required_str};
 
 pub(super) const DEFAULT_TIMEOUT_SECS: u64 = 120;
 pub(super) const MAX_TIMEOUT_SECS: u64 = 600;
@@ -43,6 +43,8 @@ pub(crate) struct Printed {
 pub(crate) struct Run {
     command: String,
     timeout_secs: u64,
+    /// Started, and left running, without the turn waiting for it.
+    background: bool,
 }
 
 pub(super) fn run_command(args: &Value) -> Result<Run, String> {
@@ -56,6 +58,7 @@ pub(super) fn run_command(args: &Value) -> Result<Run, String> {
     Ok(Run {
         command: command.into(),
         timeout_secs,
+        background: optional_bool(args, "background")?.unwrap_or(false),
     })
 }
 
@@ -64,7 +67,16 @@ impl Run {
     pub(crate) fn change(&self) -> Change {
         Change::RunCommand {
             command: self.command.clone(),
+            background: self.background,
         }
+    }
+
+    pub(crate) fn command(&self) -> &str {
+        &self.command
+    }
+
+    pub(crate) fn background(&self) -> bool {
+        self.background
     }
 
     /// Run the command in `cwd` until it exits, times out or `cancel` fires;
@@ -75,6 +87,28 @@ impl Run {
         cwd: &Path,
         cancel: &CancellationToken,
     ) -> Result<(Printed, Exit), String> {
+        let capture = Arc::new(Mutex::new(Capture::default()));
+        let child = self.start(cwd, Arc::clone(&capture))?;
+        let secs = self.timeout_secs;
+        let exit = child
+            .wait_or(async {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(secs)) => Exit::TimedOut { secs },
+                    _ = cancel.cancelled() => Exit::Cancelled,
+                }
+            })
+            .await;
+        let printed = capture.lock().unwrap().printed();
+        Ok((printed, exit))
+    }
+
+    /// Start the command in `cwd`, its output (stdout and stderr together)
+    /// going to `sink`; or why it couldn't start.
+    pub(crate) fn start(
+        &self,
+        cwd: &Path,
+        sink: Arc<Mutex<impl Sink + 'static>>,
+    ) -> Result<Child, String> {
         let (reader, writer) = io::pipe().map_err(|e| e.to_string())?;
         let mut command = shell(&self.command);
         command.command_mut().current_dir(cwd).stdin(Stdio::null());
@@ -82,7 +116,7 @@ impl Run {
             .command_mut()
             .stdout(writer.try_clone().map_err(|e| e.to_string())?)
             .stderr(writer);
-        let mut child = Group(
+        let group = Group(
             command
                 .spawn()
                 .map_err(|e| format!("could not start {SHELL}: {e}"))?,
@@ -92,34 +126,44 @@ impl Run {
         // A plain thread, not the blocking pool: something that escaped the
         // group can hold the pipe open forever, and the runtime waits for
         // blocking tasks when it shuts down.
-        let capture = Arc::new(Mutex::new(Capture::default()));
         let (done, reading) = oneshot::channel();
-        thread::spawn({
-            let capture = Arc::clone(&capture);
-            move || {
-                read_into(reader, &capture);
-                let _ = done.send(());
-            }
+        thread::spawn(move || {
+            read_into(reader, &*sink);
+            let _ = done.send(());
         });
+        Ok(Child { group, reading })
+    }
+}
 
+/// Takes a command's output as it comes.
+pub(crate) trait Sink: Send {
+    fn push(&mut self, bytes: &[u8]);
+}
+
+/// A started command.
+pub(crate) struct Child {
+    group: Group,
+    /// Fires once its output pipe is closed and read.
+    reading: oneshot::Receiver<()>,
+}
+
+impl Child {
+    /// Wait until the shell exits or `stop` gives an ending first; then kill
+    /// whatever is left of the command and read the rest of its output.
+    pub(crate) async fn wait_or(mut self, stop: impl Future<Output = Exit>) -> Exit {
         // Wait for the shell alone: on Windows the full wait also waits for
         // everything left in the job.
         let exit = tokio::select! {
-            status = child.0.inner_mut().wait() => match status.map(|s| s.code()) {
+            status = self.group.0.inner_mut().wait() => match status.map(|s| s.code()) {
                 Ok(Some(code)) => Exit::Code(code),
                 Ok(None) | Err(_) => Exit::Killed,
             },
-            _ = tokio::time::sleep(Duration::from_secs(self.timeout_secs)) => {
-                Exit::TimedOut { secs: self.timeout_secs }
-            }
-            _ = cancel.cancelled() => Exit::Cancelled,
+            exit = stop => exit,
         };
-        let _ = child.0.start_kill();
-        let _ = child.0.wait().await;
-        let _ = tokio::time::timeout(DRAIN, reading).await;
-
-        let printed = capture.lock().unwrap().printed();
-        Ok((printed, exit))
+        let _ = self.group.0.start_kill();
+        let _ = self.group.0.wait().await;
+        let _ = tokio::time::timeout(DRAIN, self.reading).await;
+        exit
     }
 }
 
@@ -153,10 +197,10 @@ fn shell(command: &str) -> CommandWrap {
     wrap
 }
 
-fn read_into(mut reader: io::PipeReader, capture: &Mutex<Capture>) {
+fn read_into(mut reader: io::PipeReader, sink: &Mutex<impl Sink>) {
     let mut buf = [0; 8192];
     while let Ok(n @ 1..) = reader.read(&mut buf) {
-        capture.lock().unwrap().push(&buf[..n]);
+        sink.lock().unwrap().push(&buf[..n]);
     }
 }
 
@@ -168,7 +212,7 @@ struct Capture {
     total: usize,
 }
 
-impl Capture {
+impl Sink for Capture {
     fn push(&mut self, mut bytes: &[u8]) {
         self.total += bytes.len();
         let room = HEAD_BYTES - self.head.len();
@@ -179,7 +223,9 @@ impl Capture {
         let over = self.tail.len().saturating_sub(TAIL_BYTES);
         self.tail.drain(..over);
     }
+}
 
+impl Capture {
     /// The text kept; a char split by the cut is left out rather than shown
     /// as U+FFFD.
     fn printed(&self) -> Printed {
@@ -233,6 +279,7 @@ mod tests {
         let run = Run {
             command: command.into(),
             timeout_secs,
+            background: false,
         };
         let (printed, exit) = run
             .execute(dir.path(), &CancellationToken::new())
@@ -255,6 +302,16 @@ mod tests {
             timeout(json!({"command": "ls", "timeout": 9999})),
             MAX_TIMEOUT_SECS
         );
+        let background = |args| run_command(&args).map(|run| run.background);
+        assert_eq!(background(json!({"command": "ls"})), Ok(false));
+        assert_eq!(
+            background(json!({"command": "ls", "background": true})),
+            Ok(true)
+        );
+        assert_eq!(
+            background(json!({"command": "ls", "background": "yes"})),
+            Err("background must be true or false".into())
+        );
     }
 
     #[cfg(unix)]
@@ -274,6 +331,7 @@ mod tests {
         let run = Run {
             command: "ls".into(),
             timeout_secs: 10,
+            background: false,
         };
 
         let (printed, _) = run
@@ -295,6 +353,7 @@ mod tests {
         let run = Run {
             command: command.into(),
             timeout_secs,
+            background: false,
         };
         let (printed, exit) = run
             .execute(dir.path(), &CancellationToken::new())
@@ -338,6 +397,7 @@ mod tests {
         let run = Run {
             command: "echo hi".into(),
             timeout_secs: 10,
+            background: false,
         };
 
         let result = run
@@ -355,6 +415,7 @@ mod tests {
         let run = Run {
             command: "sleep 30".into(),
             timeout_secs: 60,
+            background: false,
         };
 
         let (result, ()) = tokio::join!(run.execute(dir.path(), &cancel), async {

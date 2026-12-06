@@ -78,7 +78,7 @@ fn committed(line: &Committed, width: u16, diff_rows: usize) -> Paragraph<'stati
             let lines = diff::lines(path, old_text.as_deref(), new_text, width, diff_rows);
             return Paragraph::new(lines);
         }
-        Committed::Change(Change::RunCommand { command }) => ("  $   ", theme::INPUT, command),
+        Committed::Change(Change::RunCommand { command, .. }) => ("  $   ", theme::INPUT, command),
         Committed::Question(question) => ("  ?   ", theme::AGENT, question),
         Committed::Change(Change::CallTool { tool, args }) => {
             return tool_line("  →   ", theme::INPUT, tool, &preview(args));
@@ -855,6 +855,7 @@ mod tests {
     fn a_command_shows_as_a_shell_line() {
         let command = Committed::Change(Change::RunCommand {
             command: "cargo test\n--quiet".into(),
+            background: false,
         });
 
         assert_eq!(

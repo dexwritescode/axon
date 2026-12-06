@@ -16,6 +16,7 @@ Zed starts `axon` itself, so install it on your PATH first with `cargo install -
 - Streamed replies, reasoning and tool calls
 - Approval through `session/request_permission` for file changes (with a diff), commands and MCP tools
 - The model's questions (`ask_user`) through `elicitation/create`, for clients that show forms
+- Background commands, reported when they end ([below](#background-commands))
 
 A session runs one prompt at a time. A prompt sent while another runs is an error.
 
@@ -24,6 +25,12 @@ A session runs one prompt at a time. A prompt sent while another runs is an erro
 When the model calls `ask_user`, Axon sends `elicitation/create`: a form scoped to the session and the tool call, with the question as its message and one required text field, `answer`. Accepting it with an answer gives the model that answer; declining, cancelling, an empty answer or an error gives it "The user didn't answer." It waits until the client replies; after `session/cancel` the turn ends without waiting, and the client should close the form.
 
 Only a client that says it can show forms (`clientCapabilities.elicitation.form` in `initialize`) is asked; for any other, the model gets "The user didn't answer." at once. ACP still marks elicitation as unstable.
+
+## Background commands
+
+`run_command` with `background: true` starts the command (once approved; the request's title ends with "(in the background)") and returns at once, so the turn goes on and ends without it. The command runs with no timeout until it exits or the session ends, which kills it. Meanwhile the model can see what it printed so far with `command_output`.
+
+When it ends between turns, Axon sends a `tool_call_update` on the `run_command` call: `completed` for exit code 0, `failed` otherwise, with its last lines as the content. One that ends during a turn is reported right after it. The model is told with the next prompt: the notice comes before the prompt's text. ACP has no turns the agent starts by itself, so to let the model act on the result (look at the output, run more tools, then tell the user), the client sends a prompt, such as "Background command 1 finished."
 
 ## MCP servers
 
