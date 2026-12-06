@@ -119,11 +119,18 @@ impl Agent {
             let sent = history.len();
             let reply = self.stream_reply(messages, sent, events, cancel).await?;
             took = Some(began.elapsed());
-            if reply.cancelled || reply.truncated {
+            if reply.cancelled || reply.truncated || reply.timed_out.is_some() {
                 // Even when empty, so the next prompt doesn't follow a user message.
                 history.push(assistant_message(reply.text, &[])?);
                 let stop = if reply.cancelled {
                     StopReason::Cancelled
+                } else if let Some(limit) = reply.timed_out {
+                    let message = format!(
+                        "stopped: the model's reply took over {} s (AXON_REQUEST_TIMEOUT_SECS)",
+                        limit.as_secs()
+                    );
+                    events.send(Event::Error { message }).await?;
+                    StopReason::EndTurn
                 } else {
                     StopReason::MaxTokens
                 };
@@ -250,6 +257,7 @@ impl Agent {
                     }
                 }
                 Delta::Truncated => reply.truncated = true,
+                Delta::TimedOut(limit) => reply.timed_out = Some(limit),
                 Delta::Usage(tokens) => {
                     let used = Used {
                         tokens,
@@ -531,6 +539,8 @@ struct Reply {
     cancelled: bool,
     /// Cut off at the token limit; its tool calls are incomplete.
     truncated: bool,
+    /// Dropped at the time limit, given; its tool calls are incomplete.
+    timed_out: Option<Duration>,
 }
 
 fn assistant_message(text: String, calls: &[ToolCall]) -> Result<ChatCompletionRequestMessage> {
@@ -840,6 +850,48 @@ mod tests {
         assert_eq!(
             prompt(&mut handle, "hi").await,
             [delta("Let me look."), end(StopReason::MaxTokens)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reply_past_the_time_limit_ends_the_turn_and_keeps_its_tool_calls() {
+        let server = MockServer::start().await;
+        respond(&server, tool_calls(&[("c", "list_dir", "{}")])).await;
+        respond(&server, reply(&["late"]).set_delay(Duration::from_secs(3))).await;
+        respond(&server, reply(&["ok"])).await;
+        let dir = TempDir::new().unwrap();
+        let limit = Duration::from_millis(300);
+        let mut handle =
+            spawn_started(crate::test_support::agent_timed(&server, dir.path(), limit)).await;
+
+        let started = std::time::Instant::now();
+        let events = prompt(&mut handle, "list").await;
+
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        let [.., Event::Error { message }, ended] = &events[..] else {
+            panic!("no error at the end: {events:?}");
+        };
+        assert!(
+            message.starts_with("stopped: the model's reply took over 0 s"),
+            "{message}"
+        );
+        assert_eq!(ended, &end(StopReason::EndTurn));
+        prompt(&mut handle, "again").await;
+        let sent = server.received_requests().await.unwrap();
+        let messages = sent[2].body_json::<serde_json::Value>().unwrap()["messages"].clone();
+        let roles: Vec<_> = messages
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["role"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            roles,
+            ["system", "user", "assistant", "tool", "assistant", "user"]
         );
     }
 

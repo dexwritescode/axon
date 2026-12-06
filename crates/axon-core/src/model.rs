@@ -15,8 +15,9 @@ use async_openai::{
         ReasoningEffort as Effort,
     },
 };
-use futures::{Stream, StreamExt, stream};
+use futures::{Stream, StreamExt, stream, stream::BoxStream};
 use serde::Deserialize;
+use tokio::time::Instant;
 
 use crate::backend::{Backend, ReasoningEffort};
 
@@ -57,6 +58,9 @@ pub struct ModelConfig {
     pub max_tokens: u32,
     /// Sent with each request when set; otherwise the server decides.
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// Longest one model request may take, from sending it to the reply's
+    /// end; `None` for no limit.
+    pub request_timeout: Option<Duration>,
 }
 
 impl fmt::Debug for ModelConfig {
@@ -69,6 +73,7 @@ impl fmt::Debug for ModelConfig {
             .field("request_pause", &self.request_pause)
             .field("max_tokens", &self.max_tokens)
             .field("reasoning_effort", &self.reasoning_effort)
+            .field("request_timeout", &self.request_timeout)
             .finish()
     }
 }
@@ -83,6 +88,8 @@ pub(crate) enum Delta {
     ToolCall(ChatCompletionMessageToolCallChunk),
     /// The reply hit `max_tokens` and was cut off.
     Truncated,
+    /// The request ran past the time limit, given, and was dropped; last.
+    TimedOut(Duration),
     /// The request's size in tokens, the prompt and the reply; last, from
     /// servers that report it.
     Usage(u64),
@@ -134,6 +141,7 @@ pub(crate) struct ModelClient {
     backend: Backend,
     max_tokens: u32,
     reasoning_effort: Option<ReasoningEffort>,
+    request_timeout: Option<Duration>,
 }
 
 impl ModelClient {
@@ -147,16 +155,21 @@ impl ModelClient {
             backend: config.backend,
             max_tokens: config.max_tokens,
             reasoning_effort: config.reasoning_effort,
+            request_timeout: config.request_timeout,
         }
     }
 
     /// Stream the model's reply: reasoning, text and tool-call fragments, in order.
-    /// Dropping the stream cancels the request.
+    /// Dropping the stream cancels the request. Past the time limit, the
+    /// request is dropped and the stream ends with `TimedOut`.
     pub(crate) async fn stream_chat(
         &self,
         messages: Vec<ChatCompletionRequestMessage>,
         tools: Vec<ChatCompletionTools>,
-    ) -> Result<impl Stream<Item = Result<Delta>> + use<>> {
+    ) -> Result<BoxStream<'static, Result<Delta>>> {
+        let deadline = self
+            .request_timeout
+            .map(|limit| (Instant::now() + limit, limit));
         let mut request = CreateChatCompletionRequestArgs::default();
         request
             .model(&self.model)
@@ -183,13 +196,17 @@ impl ModelClient {
             });
         }
         let request = request.build()?;
-        let stream = self
-            .inner
-            .chat()
-            .create_stream_byot::<_, Chunk>(request)
-            .await?;
+        let chat = self.inner.chat();
+        let sending = chat.create_stream_byot::<_, Chunk>(request);
+        let stream = match deadline {
+            None => sending.await?,
+            Some((at, limit)) => match tokio::time::timeout_at(at, sending).await {
+                Ok(stream) => stream?,
+                Err(_) => return Ok(stream::iter([Ok(Delta::TimedOut(limit))]).boxed()),
+            },
+        };
 
-        Ok(stream.flat_map(|chunk| {
+        let deltas = stream.flat_map(|chunk| {
             let deltas: Vec<Result<Delta>> = match chunk {
                 Err(e) => vec![Err(server_error(e))],
                 Ok(Chunk { choices, usage }) => choices
@@ -215,8 +232,29 @@ impl ModelClient {
                     .collect(),
             };
             stream::iter(deltas)
-        }))
+        });
+        Ok(match deadline {
+            None => deltas.boxed(),
+            Some((at, limit)) => until(at, limit, deltas).boxed(),
+        })
     }
+}
+
+/// `deltas` until `at`, when it is dropped and `TimedOut(limit)` ends it.
+fn until(
+    at: Instant,
+    limit: Duration,
+    deltas: impl Stream<Item = Result<Delta>> + Send + 'static,
+) -> impl Stream<Item = Result<Delta>> + Send + 'static {
+    let state = Some((deltas.boxed(), Box::pin(tokio::time::sleep_until(at))));
+    stream::unfold(state, move |state| async move {
+        let (mut deltas, mut sleep) = state?;
+        tokio::select! {
+            biased;
+            delta = deltas.next() => delta.map(|delta| (delta, Some((deltas, sleep)))),
+            _ = &mut sleep => Some((Ok(Delta::TimedOut(limit)), None)),
+        }
+    })
 }
 
 /// A streamed chunk, read with the reasoning that async-openai's own type drops.
@@ -311,6 +349,7 @@ mod tests {
                     calls.push(chunk);
                 }
                 Delta::Truncated => texts.push("<truncated>".into()),
+                Delta::TimedOut(limit) => texts.push(format!("<timed out {limit:?}>")),
                 Delta::Usage(tokens) => texts.push(format!("<usage {tokens}>")),
             }
         }
@@ -430,6 +469,35 @@ mod tests {
         });
 
         assert_eq!(collect(&client).await.unwrap().0, ["ok"]);
+    }
+
+    #[tokio::test]
+    async fn a_server_slower_than_the_time_limit_ends_the_reply_with_timed_out() {
+        let server = MockServer::start().await;
+        respond(&server, reply(&["late"]).set_delay(Duration::from_secs(3))).await;
+        let client = ModelClient::new(&ModelConfig {
+            request_timeout: Some(Duration::from_millis(200)),
+            ..config(api_url(&server))
+        });
+
+        let started = Instant::now();
+        let (texts, _) = collect(&client).await.unwrap();
+
+        assert_eq!(texts, ["<timed out 200ms>"]);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn a_reply_still_streaming_at_the_time_limit_ends_with_timed_out() {
+        let limit = Duration::from_millis(100);
+        let deltas = stream::iter([Ok(Delta::Text("Hmm".into()))]).chain(stream::pending());
+
+        let got: Vec<_> = until(Instant::now() + limit, limit, deltas)
+            .map(|delta| format!("{:?}", delta.unwrap()))
+            .collect()
+            .await;
+
+        assert_eq!(got, [r#"Text("Hmm")"#, "TimedOut(100ms)"]);
     }
 
     #[tokio::test]

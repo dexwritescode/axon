@@ -21,6 +21,7 @@ To set the context size in LM Studio, load the model with `lms load qwen/qwen3.6
 | --- | --- | --- |
 | `AXON_MAX_TOKENS` | `16384` | Most tokens per reply, reasoning included. A reply cut off here ends the turn |
 | `AXON_REASONING_EFFORT` | unset | `none`, `low`, `medium` or `high`, sent with each request |
+| `AXON_REQUEST_TIMEOUT_SECS` | `300` | Longest one model request may take, from sending it to the reply's end; `0` for no limit. A reply past it is dropped and the turn ends with an error, keeping what the turn did so far |
 
 `none` turns thinking off where the server supports it, as LM Studio does for Qwen. A server may reject a value it doesn't support.
 

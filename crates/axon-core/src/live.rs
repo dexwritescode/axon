@@ -29,6 +29,7 @@ fn live_config() -> model::ModelConfig {
         request_pause: RequestPause::Fixed(Duration::ZERO),
         max_tokens: 4096,
         reasoning_effort: None,
+        request_timeout: None,
     }
 }
 
@@ -70,6 +71,7 @@ async fn live_backend_reports_its_context_and_answers() {
                 }
             }
             Delta::Truncated => panic!("the reply hit the token limit"),
+            Delta::TimedOut(_) => panic!("the reply hit the time limit"),
             Delta::Usage(_) => {}
         }
     }
