@@ -4,6 +4,7 @@
 
 mod backend;
 mod background;
+mod compact;
 mod context;
 mod jail;
 #[cfg(test)]
@@ -161,6 +162,7 @@ impl SessionFactory for CoreFactory {
                 request_pause: self.config.request_pause,
                 seen: Default::default(),
                 background: Default::default(),
+                used: Default::default(),
             },
             async move { context::discover(&http, backend, &base_url, &api_key, &model).await },
             mcp,

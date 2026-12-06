@@ -69,6 +69,15 @@ fn committed(line: &Committed, width: u16, diff_rows: usize) -> Paragraph<'stati
             let line = format!("  ✻   thought · {} chars", size(text.chars().count()));
             return Paragraph::new(Line::from(line).fg(theme::MUTED));
         }
+        Committed::Compacted { before, after } => {
+            let tokens = |n: &u64| size(usize::try_from(*n).unwrap_or(usize::MAX));
+            let line = format!(
+                "  ≡   context compacted · {} → {} tokens",
+                tokens(before),
+                tokens(after)
+            );
+            return Paragraph::new(Line::from(line).fg(theme::MUTED));
+        }
         Committed::Change(Change::WriteFile {
             path,
             old_text,
@@ -686,6 +695,19 @@ mod tests {
         assert_eq!(
             text(committed(&thought, 80, COMMITTED_DIFF_ROWS), 80),
             ["  ✻   thought · 4.1k chars"]
+        );
+    }
+
+    #[test]
+    fn a_compaction_commits_as_one_line_with_the_sizes() {
+        let compacted = Committed::Compacted {
+            before: 6140,
+            after: 420,
+        };
+
+        assert_eq!(
+            text(committed(&compacted, 80, COMMITTED_DIFF_ROWS), 80),
+            ["  ≡   context compacted · 6.1k → 420 tokens"]
         );
     }
 

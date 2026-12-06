@@ -70,6 +70,7 @@ async fn live_backend_reports_its_context_and_answers() {
                 }
             }
             Delta::Truncated => panic!("the reply hit the token limit"),
+            Delta::Usage(_) => {}
         }
     }
 

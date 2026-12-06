@@ -320,7 +320,9 @@ impl Prompt<'_> {
                 Event::CommandFinished {
                     call, exit, output, ..
                 } => self.update(command_finished(call, exit, output))?,
+                // Nothing to show for it in ACP.
                 Event::ContextLimit { .. }
+                | Event::Compacted { .. }
                 | Event::History { .. }
                 | Event::ToolCallStreaming { .. }
                 | Event::Paused { .. } => {}

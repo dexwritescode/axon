@@ -186,6 +186,11 @@ pub(crate) enum Committed {
     Question(String),
     Error(String),
     Cancelled,
+    /// The history was replaced by a summary: about `before` tokens, then `after`.
+    Compacted {
+        before: u64,
+        after: u64,
+    },
 }
 
 impl App {
@@ -509,6 +514,7 @@ impl App {
                 self.context_limit = tokens;
                 Vec::new()
             }
+            Event::Compacted { before, after } => vec![Committed::Compacted { before, after }],
             // Not shown yet (todo); the model still hears of it with the next prompt.
             Event::CommandFinished { .. } => Vec::new(),
             Event::History { items } => items
