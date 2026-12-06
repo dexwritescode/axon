@@ -25,7 +25,12 @@ A merged PR releases only when it is labelled:
 
 A run started by hand from the Actions tab releases a patch if anything merged since the last release.
 
-Leave most PRs unlabelled. `release:minor` is only for a big rollout the maintainer announces. `release:major` waits for 1.0.
+Label every PR that changes what axon does:
+
+- `release:patch`: a fix or a small feature.
+- `release:minor`: a big feature (compaction, background agents, the Plan tool).
+- No label: docs, tests or CI only.
+- `release:major` waits for 1.0.
 
 A PR that adds a session store migration always gets `release:patch`, with the migration at `main`'s version without `-dev`. Migrations count a dev build as its release, so each format change needs a release of its own.
 
