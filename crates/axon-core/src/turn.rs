@@ -104,6 +104,8 @@ impl Agent {
         // doesn't leave it for the next prompt to follow.
         let mut nudge = false;
         let mut took = None;
+        // Asked once a turn: a server that can't say would cost a probe per request.
+        let mut asked = false;
         for _ in 0..self.max_requests {
             if let Some(took) = took
                 && !self
@@ -123,13 +125,22 @@ impl Agent {
             let reply = self.stream_reply(messages, sent, events, cancel).await?;
             took = Some(began.elapsed());
             // A server loading the model on demand has it loaded now, so it
-            // can say its size.
-            if !reply.cancelled
+            // can say its size. Not after a timeout: that server may hang again.
+            if !asked
+                && !reply.cancelled
+                && reply.timed_out.is_none()
                 && self.context.limit().is_none()
-                && let Some(tokens) = self.context.ask().await
             {
-                let tokens = Some(tokens);
-                events.send(Event::ContextLimit { tokens }).await?;
+                asked = true;
+                let found = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => None,
+                    found = self.context.ask() => found,
+                };
+                if let Some(tokens) = found {
+                    let tokens = Some(tokens);
+                    events.send(Event::ContextLimit { tokens }).await?;
+                }
             }
             if reply.cancelled || reply.truncated || reply.timed_out.is_some() {
                 // Even when empty, so the next prompt doesn't follow a user message.

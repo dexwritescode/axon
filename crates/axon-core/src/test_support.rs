@@ -149,6 +149,7 @@ pub(crate) async fn spawn_saving(
     spawn_mcp_saving(
         agent,
         Context::fixed(None),
+        None,
         async { Started::default() },
         store,
         saved,
@@ -166,7 +167,16 @@ pub(crate) async fn spawn_limited(
 ) -> SessionHandle {
     let mcp = async { Started::default() };
     let context = Context::fixed(Some(limit));
-    spawn_mcp_saving(agent, context, mcp, store, Saved::default(), keep).await
+    spawn_mcp_saving(
+        agent,
+        context,
+        Some(limit),
+        mcp,
+        store,
+        Saved::default(),
+        keep,
+    )
+    .await
 }
 
 /// Like `spawn_saving`, the server giving `answers` for the context size in
@@ -179,7 +189,8 @@ pub(crate) async fn spawn_asking(
 ) -> SessionHandle {
     let mcp = async { Started::default() };
     let context = Context::answering(answers);
-    spawn_mcp_saving(agent, context, mcp, store, Saved::default(), keep).await
+    let first = answers.first().copied().flatten();
+    spawn_mcp_saving(agent, context, first, mcp, store, Saved::default(), keep).await
 }
 
 /// A 200 SSE response streaming these text deltas, then the request's
@@ -208,6 +219,7 @@ pub(crate) async fn spawn_mcp(
     spawn_mcp_saving(
         agent,
         Context::fixed(None),
+        None,
         mcp,
         store,
         Saved::default(),
@@ -219,6 +231,7 @@ pub(crate) async fn spawn_mcp(
 async fn spawn_mcp_saving(
     mut agent: Agent,
     context: Context,
+    first: Option<u64>,
     mcp: impl Future<Output = Started> + Send + 'static,
     store: Store,
     saved: Saved,
@@ -232,10 +245,9 @@ async fn spawn_mcp_saving(
         agent.context = context;
         crate::session::spawn(agent, mcp, store, saved)
     };
-    let first = all.recv().await;
-    assert!(
-        matches!(first, Some(Event::ContextLimit { .. })),
-        "{first:?}"
+    assert_eq!(
+        all.recv().await,
+        Some(Event::ContextLimit { tokens: first })
     );
     let (tx, events) = mpsc::channel(crate::session::EVENT_BUFFER);
     tokio::spawn(async move {
