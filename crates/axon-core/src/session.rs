@@ -16,11 +16,10 @@ const COMMAND_BUFFER: usize = 16;
 pub(crate) const EVENT_BUFFER: usize = 64;
 
 /// Start a session task that saves to `store`, going on from `saved`, and
-/// return the frontend's end of it. The task first waits for the context
-/// limit and for `mcp`, the MCP servers starting.
+/// return the frontend's end of it. The task first asks for the context
+/// limit and waits for `mcp`, the MCP servers starting.
 pub(crate) fn spawn(
     agent: Agent,
-    context_limit: impl Future<Output = Option<u64>> + Send + 'static,
     mcp: impl Future<Output = Started> + Send + 'static,
     store: Store,
     saved: Saved,
@@ -28,15 +27,7 @@ pub(crate) fn spawn(
     let (commands, command_rx) = mpsc::channel(COMMAND_BUFFER);
     let (event_tx, events) = mpsc::channel(EVENT_BUFFER);
     let id = store.id();
-    tokio::spawn(run(
-        agent,
-        context_limit,
-        mcp,
-        store,
-        saved,
-        command_rx,
-        event_tx,
-    ));
+    tokio::spawn(run(agent, mcp, store, saved, command_rx, event_tx));
     SessionHandle {
         id,
         commands,
@@ -47,16 +38,16 @@ pub(crate) fn spawn(
 /// Runs until the frontend drops its command sender or its event receiver.
 async fn run(
     mut agent: Agent,
-    context_limit: impl Future<Output = Option<u64>> + Send,
     mcp: impl Future<Output = Started> + Send,
     mut store: Store,
     saved: Saved,
     mut commands: mpsc::Receiver<Command>,
     events: mpsc::Sender<Event>,
 ) {
-    let (tokens, started) = tokio::join!(context_limit, mcp);
+    let (_, started) = tokio::join!(agent.context.ask(), mcp);
     agent.tools.extend(started.schemas);
     agent.mcp = started.mcp;
+    let tokens = agent.context.limit();
     if events.send(Event::ContextLimit { tokens }).await.is_err() {
         return;
     }
@@ -99,6 +90,13 @@ async fn run(
         };
         match command {
             Command::Prompt { text } => {
+                // The model may have been reloaded at another size since.
+                if let Some(tokens) = agent.context.ask().await {
+                    let tokens = Some(tokens);
+                    if events.send(Event::ContextLimit { tokens }).await.is_err() {
+                        return;
+                    }
+                }
                 let mut record = Turn::new(text.clone());
                 let before = history.len();
                 let told = std::mem::take(&mut notices);
@@ -106,7 +104,7 @@ async fn run(
                 history.push(ChatCompletionRequestMessage::User(input.into()));
                 let (result, compacted) = turn(
                     &agent,
-                    tokens,
+                    agent.context.limit(),
                     &mut history,
                     &mut last_call,
                     &mut commands,
@@ -536,6 +534,73 @@ mod tests {
         assert!(matches!(events[0], Event::Compacted { .. }), "{events:?}");
     }
 
+    fn limit(tokens: u64) -> Event {
+        Event::ContextLimit {
+            tokens: Some(tokens),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_limit_unknown_at_the_start_is_asked_for_after_the_first_reply() {
+        let server = MockServer::start().await;
+        respond(&server, reply_using(&["Buy milk."], 900)).await;
+        respond(&server, reply(&["The user needs milk."])).await;
+        respond(&server, reply(&["Milk."])).await;
+        let (root, cwd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let store = Store::new(root.path(), cwd.path(), "test-model");
+        // Unknown at the start and before the turn; loaded by its request.
+        let answers = [None, None, Some(1000)];
+        let mut handle =
+            crate::test_support::spawn_asking(agent(&server, cwd.path()), &answers, store, ())
+                .await;
+
+        let first = prompt(&mut handle, "what do I need?").await;
+        let second = prompt(&mut handle, "remind me").await;
+
+        assert_eq!(
+            first,
+            [delta("Buy milk."), limit(1000), end(StopReason::EndTurn)]
+        );
+        assert!(matches!(second[0], Event::Compacted { .. }), "{second:?}");
+    }
+
+    #[tokio::test]
+    async fn a_new_size_is_told_before_the_next_turn() {
+        let server = MockServer::start().await;
+        respond(&server, reply(&["Hi"])).await;
+        let (root, cwd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let store = Store::new(root.path(), cwd.path(), "test-model");
+        let answers = [Some(8192), Some(65536)];
+        let mut handle =
+            crate::test_support::spawn_asking(agent(&server, cwd.path()), &answers, store, ())
+                .await;
+
+        assert_eq!(
+            prompt(&mut handle, "hi").await,
+            [limit(65536), delta("Hi"), end(StopReason::EndTurn)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_server_saying_nothing_keeps_the_last_size() {
+        let server = MockServer::start().await;
+        respond(&server, reply_using(&["Buy milk."], 900)).await;
+        respond(&server, reply(&["The user needs milk."])).await;
+        respond(&server, reply(&["Milk."])).await;
+        let (root, cwd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let store = Store::new(root.path(), cwd.path(), "test-model");
+        let answers = [Some(1000), None];
+        let mut handle =
+            crate::test_support::spawn_asking(agent(&server, cwd.path()), &answers, store, ())
+                .await;
+
+        let first = prompt(&mut handle, "what do I need?").await;
+        let second = prompt(&mut handle, "remind me").await;
+
+        assert_eq!(first, [delta("Buy milk."), end(StopReason::EndTurn)]);
+        assert!(matches!(second[0], Event::Compacted { .. }), "{second:?}");
+    }
+
     #[tokio::test]
     async fn a_summary_cut_off_at_the_token_limit_is_not_used() {
         let server = MockServer::start().await;
@@ -655,7 +720,6 @@ mod tests {
             ..
         } = super::spawn(
             agent(&server, cwd.path()),
-            async { None },
             async { Started::default() },
             store,
             saved,

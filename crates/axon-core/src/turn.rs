@@ -19,6 +19,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::background::Background;
+use crate::context::Context;
 use crate::mcp::Mcp;
 use crate::model::{Delta, ModelClient, RequestPause, ToolCall, ToolCalls};
 use crate::tools::{self, Action, Printed, Seen};
@@ -65,6 +66,8 @@ pub(crate) struct Agent {
     /// The last request's size, as the server measured it; None before one
     /// does, or after compaction.
     pub(crate) used: Mutex<Option<Used>>,
+    /// The model's context size.
+    pub(crate) context: Context,
 }
 
 /// A request's size in tokens, its prompt and reply, as the server measured
@@ -101,6 +104,8 @@ impl Agent {
         // doesn't leave it for the next prompt to follow.
         let mut nudge = false;
         let mut took = None;
+        // Asked once a turn: a server that can't say would cost a probe per request.
+        let mut asked = false;
         for _ in 0..self.max_requests {
             if let Some(took) = took
                 && !self
@@ -119,6 +124,24 @@ impl Agent {
             let sent = history.len();
             let reply = self.stream_reply(messages, sent, events, cancel).await?;
             took = Some(began.elapsed());
+            // A server loading the model on demand has it loaded now, so it
+            // can say its size. Not after a timeout: that server may hang again.
+            if !asked
+                && !reply.cancelled
+                && reply.timed_out.is_none()
+                && self.context.limit().is_none()
+            {
+                asked = true;
+                let found = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => None,
+                    found = self.context.ask() => found,
+                };
+                if let Some(tokens) = found {
+                    let tokens = Some(tokens);
+                    events.send(Event::ContextLimit { tokens }).await?;
+                }
+            }
             if reply.cancelled || reply.truncated || reply.timed_out.is_some() {
                 // Even when empty, so the next prompt doesn't follow a user message.
                 history.push(assistant_message(reply.text, &[])?);
@@ -915,7 +938,6 @@ mod tests {
         let store = crate::store::Store::new(sessions.path(), dir.path(), "test-model");
         let mut handle = crate::session::spawn(
             agent(&server, dir.path()),
-            async { None },
             async { Default::default() },
             store,
             Default::default(),
