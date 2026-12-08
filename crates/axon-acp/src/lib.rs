@@ -322,6 +322,7 @@ impl Prompt<'_> {
                 } => self.update(command_finished(call, exit, output))?,
                 // Nothing to show for it in ACP.
                 Event::ContextLimit { .. }
+                | Event::ContextUsed { .. }
                 | Event::Compacted { .. }
                 | Event::History { .. }
                 | Event::ToolCallStreaming { .. }

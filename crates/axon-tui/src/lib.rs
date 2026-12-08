@@ -5,12 +5,14 @@ mod app;
 mod diff;
 mod draw;
 mod prompt;
+mod status;
 mod theme;
 
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
 pub use app::Settings;
+pub use status::StatusLine;
 
 use app::{Action, App, Committed};
 use axon_protocol::{Command, Event, Resume, SessionError, SessionFactory, SessionHandle};

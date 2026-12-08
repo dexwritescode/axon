@@ -51,13 +51,22 @@ impl Agent {
     /// measured it, plus an estimate of the messages added since (tool
     /// output a cancelled turn left, say); all estimated before one did, or
     /// when the history was cut back since.
-    fn size(&self, history: &[ChatCompletionRequestMessage]) -> u64 {
+    pub(crate) fn size(&self, history: &[ChatCompletionRequestMessage]) -> u64 {
         match *self.used.lock().expect("used lock") {
             Some(Used { tokens, messages }) if messages <= history.len() => {
                 tokens + estimate(&history[messages..])
             }
             _ => self.estimate(history),
         }
+    }
+
+    /// The history was cut back to `len` messages: a size measured with more
+    /// no longer holds.
+    pub(crate) fn forget_past(&self, len: usize) {
+        self.used
+            .lock()
+            .expect("used lock")
+            .take_if(|used| used.messages > len);
     }
 
     /// A request's size with `history`, all estimated: the system prompt,

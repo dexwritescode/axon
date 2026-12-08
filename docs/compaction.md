@@ -107,7 +107,7 @@ Simple first: one summary, between prompts, when the history gets near the limit
    messages need keeping verbatim (or their tool output shortened) for it to go on.
 2. Keep the last exchange or two verbatim after the summary, as Claude Code does.
 3. Cheaper first: shorten old tool output (keep the first lines) before summarizing.
-4. `/compact` in the TUI, and showing the context in use (`48k / 262k · 18%`, the axon todo).
+4. `/compact` in the TUI. (The context in use now shows in its status line.)
 5. The "Context strategies" trait: choose and tune per use.
 
 ## Decisions to confirm

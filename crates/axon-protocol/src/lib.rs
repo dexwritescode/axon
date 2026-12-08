@@ -28,6 +28,10 @@ pub enum Command {
 pub enum Event {
     /// The model's context size in tokens, as the server reports it; None when it doesn't. Always the session's first event, and sent again when the server reports a new size (the model loaded on the first request, or reloaded).
     ContextLimit { tokens: Option<u64> },
+    /// About how many tokens the next request takes before its prompt: what
+    /// compaction compares with the limit. Sent after the session's first
+    /// `ContextLimit`, and just before each `TurnEnded`.
+    ContextUsed { tokens: u64 },
     /// The history was replaced by the model's summary of it, before the
     /// turn: about `before` tokens, then `after` (estimated).
     Compacted { before: u64, after: u64 },
@@ -68,7 +72,7 @@ pub enum Event {
         output: String,
     },
     /// What a resumed session showed before, in order; sent after
-    /// `ContextLimit`, only when there is something.
+    /// `ContextLimit` and `ContextUsed`, only when there is something.
     #[serde(skip)]
     History { items: Vec<Past> },
 }
@@ -249,6 +253,10 @@ mod tests {
         same(
             Event::ContextLimit { tokens: Some(8) },
             json!({"type": "context_limit", "tokens": 8}),
+        );
+        same(
+            Event::ContextUsed { tokens: 8 },
+            json!({"type": "context_used", "tokens": 8}),
         );
         same(
             Event::Compacted {

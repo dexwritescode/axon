@@ -51,6 +51,10 @@ async fn run(
     if events.send(Event::ContextLimit { tokens }).await.is_err() {
         return;
     }
+    let tokens = agent.size(&saved.history);
+    if events.send(Event::ContextUsed { tokens }).await.is_err() {
+        return;
+    }
     if !saved.past.is_empty() {
         let items = saved.past;
         if events.send(Event::History { items }).await.is_err() {
@@ -122,6 +126,7 @@ async fn run(
                         // The prompt's message goes, and with it the notices:
                         // keep them for the next prompt.
                         history.truncate(before);
+                        agent.forget_past(before);
                         notices = told;
                         ending.push(Event::Error {
                             message: format!("{e:#}"),
@@ -130,6 +135,8 @@ async fn run(
                     }
                 };
                 record.messages = history[before..].to_vec();
+                let tokens = agent.size(&history);
+                ending.push(Event::ContextUsed { tokens });
                 ending.push(Event::TurnEnded { stop });
                 for event in &ending {
                     record.record(event);
@@ -534,6 +541,71 @@ mod tests {
         assert!(matches!(events[0], Event::Compacted { .. }), "{events:?}");
     }
 
+    #[tokio::test]
+    async fn the_context_in_use_is_told_at_the_start_and_as_each_turn_ends() {
+        let server = MockServer::start().await;
+        respond(&server, reply_using(&["Hi"], 800)).await;
+        let root = tempfile::tempdir().unwrap();
+        let agent = agent(&server, Path::new("."));
+        let empty = agent.size(&[]);
+        let store = Store::new(root.path(), &agent.cwd, "test-model");
+        let mcp = async { Started::default() };
+        let mut handle = super::spawn(agent, mcp, store, Saved::default());
+
+        handle.events.recv().await;
+        assert_eq!(
+            handle.events.recv().await,
+            Some(Event::ContextUsed { tokens: empty })
+        );
+        let text = "hi".into();
+        handle
+            .commands
+            .send(Command::Prompt { text })
+            .await
+            .unwrap();
+        assert_eq!(handle.events.recv().await, Some(delta("Hi")));
+        assert_eq!(
+            handle.events.recv().await,
+            Some(Event::ContextUsed { tokens: 800 })
+        );
+        assert_eq!(handle.events.recv().await, Some(end(StopReason::EndTurn)));
+    }
+
+    #[tokio::test]
+    async fn a_size_measured_in_a_failed_turn_is_not_used_once_the_history_grows_back() {
+        let server = MockServer::start().await;
+        respond(&server, client_error()).await;
+        respond(&server, reply(&["Hi"])).await;
+        let root = tempfile::tempdir().unwrap();
+        let agent = agent(&server, Path::new("."));
+        // As a request of the failing turn would have left it.
+        *agent.used.lock().unwrap() = Some(crate::turn::Used {
+            tokens: 1_000_000,
+            messages: 2,
+        });
+        let store = Store::new(root.path(), &agent.cwd, "test-model");
+        let mcp = async { Started::default() };
+        let mut handle = super::spawn(agent, mcp, store, Saved::default());
+
+        prompt(&mut handle, "fails").await;
+        let text = "hi".into();
+        handle
+            .commands
+            .send(Command::Prompt { text })
+            .await
+            .unwrap();
+        let mut used = None;
+        loop {
+            match handle.events.recv().await.unwrap() {
+                Event::ContextUsed { tokens } => used = Some(tokens),
+                Event::TurnEnded { .. } => break,
+                _ => {}
+            }
+        }
+
+        assert!(used.unwrap() < 1_000_000, "{used:?}");
+    }
+
     fn limit(tokens: u64) -> Event {
         Event::ContextLimit {
             tokens: Some(tokens),
@@ -725,8 +797,13 @@ mod tests {
             saved,
         );
         assert_eq!(all.recv().await, Some(Event::ContextLimit { tokens: None }));
+        let Some(Event::ContextUsed { tokens }) = all.recv().await else {
+            panic!("ContextUsed should follow ContextLimit");
+        };
+        // The resumed history counts, on top of the system prompt and tools.
+        assert!(tokens > agent(&server, cwd.path()).size(&[]), "{tokens}");
         let Some(Event::History { items }) = all.recv().await else {
-            panic!("History should follow ContextLimit");
+            panic!("History should follow ContextUsed");
         };
         assert_eq!(
             items[..3],

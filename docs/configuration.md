@@ -43,3 +43,4 @@ For example, with a ratio of `0.5` and `30` seconds, a 10 s request is followed 
 | `AXON_PROFILE` | unset | A TOML file that changes the agent; see [Profiles](profiles.md) |
 | `AXON_SESSIONS_DIR` | `~/.axon/sessions` | Where sessions are saved; see [Terminal UI](tui.md#sessions) |
 | `AXON_PASTE_TOKEN_CHARS` | `1000` | In the terminal UI, pastes longer than this show as one token; see [Terminal UI](tui.md#pastes) |
+| `AXON_STATUS_LINE` | `context` | What the terminal UI shows below the input, or `none`; see [Terminal UI](tui.md#status-line) |
