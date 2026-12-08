@@ -80,10 +80,13 @@ impl Turn {
             | (Some(Event::ReasoningDelta { text }), Event::ReasoningDelta { text: more }) => {
                 text.push_str(more)
             }
-            // The limit is asked again on resume, so an old one isn't kept.
+            // Both are told again on resume, so old ones aren't kept.
             (
                 _,
-                Event::ToolCallStreaming { .. } | Event::Paused { .. } | Event::ContextLimit { .. },
+                Event::ToolCallStreaming { .. }
+                | Event::Paused { .. }
+                | Event::ContextLimit { .. }
+                | Event::ContextUsed { .. },
             ) => {}
             _ => self.events.push(event.clone()),
         }
@@ -670,10 +673,11 @@ mod tests {
     }
 
     #[test]
-    fn record_joins_deltas_and_drops_progress_and_the_context_limit() {
+    fn record_joins_deltas_and_drops_progress_and_the_context_size() {
         let mut turn = Turn::new("hi".into());
         for event in [
             Event::ContextLimit { tokens: Some(1000) },
+            Event::ContextUsed { tokens: 500 },
             Event::ReasoningDelta { text: "a".into() },
             Event::ReasoningDelta { text: "b".into() },
             Event::Paused { secs: 1 },

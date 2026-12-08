@@ -9,6 +9,7 @@ use chrono::{DateTime, Local};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 
 use crate::prompt::Prompt;
+use crate::status::StatusLine;
 
 /// The tool that asks the user a question; its call shows as the question.
 const ASK_USER: &str = "ask_user";
@@ -33,6 +34,8 @@ pub(crate) struct App {
     pub(crate) recall: Option<(usize, Prompt)>,
     /// The model's context size in tokens, when the server reported it.
     pub(crate) context_limit: Option<u64>,
+    /// The tokens of it in use, as of the session's start or the last turn.
+    pub(crate) context_used: Option<u64>,
     /// The running turn; Enter queues until it ends.
     pub(crate) turn: Option<Turn>,
     /// How the last turn ended, shown in the activity row until the next one.
@@ -61,16 +64,19 @@ pub(crate) struct Question {
 }
 
 /// How the TUI behaves, set by the binary.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Settings {
     /// A paste longer than this many chars shows as one token in the input.
     pub paste_token_chars: usize,
+    /// What shows below the input.
+    pub status_line: StatusLine,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             paste_token_chars: 1000,
+            status_line: StatusLine::default(),
         }
     }
 }
@@ -512,6 +518,10 @@ impl App {
             }
             Event::ContextLimit { tokens } => {
                 self.context_limit = tokens;
+                Vec::new()
+            }
+            Event::ContextUsed { tokens } => {
+                self.context_used = Some(tokens);
                 Vec::new()
             }
             Event::Compacted { before, after } => vec![Committed::Compacted { before, after }],
@@ -1326,14 +1336,17 @@ mod tests {
     }
 
     #[test]
-    fn the_context_limit_is_kept_for_the_session() {
+    fn the_context_limit_and_use_are_kept_for_the_session() {
         let mut app = App::default();
 
         app.on_event(Event::ContextLimit {
             tokens: Some(262144),
         });
 
+        app.on_event(Event::ContextUsed { tokens: 5000 });
+
         assert_eq!(app.context_limit, Some(262144));
+        assert_eq!(app.context_used, Some(5000));
     }
 
     /// A turn that asked "Which colour?" while "half" was typed in the input.

@@ -28,6 +28,9 @@ pub struct Config {
     /// How long a paste is before the TUI shows it as a token; None leaves
     /// the TUI's default.
     pub paste_token_chars: Option<usize>,
+    /// `AXON_STATUS_LINE`, what the TUI's status line shows, read by the TUI;
+    /// None leaves its default.
+    pub status_line: Option<String>,
 }
 
 impl Config {
@@ -47,6 +50,7 @@ impl Config {
             agent: profile.agent,
             sessions: sessions_dir(&lookup, home.clone())?,
             paste_token_chars: paste_token_chars(&lookup)?,
+            status_line: lookup("AXON_STATUS_LINE"),
             mcp: McpFiles {
                 profile: profile.mcp_servers,
                 exclude: profile.mcp_exclude_scopes,
@@ -912,6 +916,7 @@ allow = ["measure"]
         assert_eq!(config.model.reasoning_effort, None);
         assert_eq!(config.sessions, PathBuf::from("/home/u/.axon/sessions"));
         assert_eq!(config.paste_token_chars, None);
+        assert_eq!(config.status_line, None);
         assert_eq!(config.agent, AgentConfig::default());
         assert_eq!(config.mcp.dir, Some(PathBuf::from("/home/u/.axon")));
 

@@ -40,9 +40,23 @@ Ctrl+Enter needs a terminal with the kitty keyboard protocol, such as kitty, Wez
 
 A paste longer than 1000 characters shows as a single `[pasted N chars]` token in the input and the history. The model gets the full text. Set `AXON_PASTE_TOKEN_CHARS` to change the limit.
 
-## Context size
+## Status line
 
-At the start of a session Axon asks the server for the model's context size and shows it after each turn, for example `✓ Finished at 14:32 · 2m 5s · 262k context`. Every `AXON_BACKEND` except `openai` reports it. Ollama and LM Studio report it only while the model is loaded.
+Below the input, the status line shows the context in use, of the model's context size:
+
+```
+  48k / 65k context · 74 %
+```
+
+It updates when a session starts and after each turn. Over 75 %, the next prompt first [compacts](compaction.md) the conversation. The number comes from the server; what it hasn't measured yet, such as a resumed or cancelled turn, is estimated.
+
+Axon asks the server for the context size. Every `AXON_BACKEND` except `openai` reports it; Ollama and LM Studio only while the model is loaded. Without it, the line shows only the tokens in use.
+
+Set `AXON_STATUS_LINE` to choose what the line shows, as a list separated by commas, or to `none` to turn it off:
+
+| Item | Shows |
+| --- | --- |
+| `context` | The context in use |
 
 ## Sessions
 

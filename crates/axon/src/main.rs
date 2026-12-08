@@ -3,7 +3,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use axon_core::CoreFactory;
 use axon_protocol::Resume;
 
@@ -73,7 +73,7 @@ async fn run() -> Result<()> {
     match cli(&args)? {
         Cli::Tui(resume) => {
             let config = axon_config::Config::from_env()?;
-            let settings = tui_settings(config.paste_token_chars);
+            let settings = tui_settings(config.paste_token_chars, config.status_line)?;
             let factory = CoreFactory::new(
                 config.model,
                 config.agent,
@@ -109,12 +109,20 @@ fn cli(args: &[String]) -> Result<Cli> {
 }
 
 /// The TUI's defaults, with what the config sets.
-fn tui_settings(paste_token_chars: Option<usize>) -> axon_tui::Settings {
+fn tui_settings(
+    paste_token_chars: Option<usize>,
+    status_line: Option<String>,
+) -> Result<axon_tui::Settings> {
     let mut settings = axon_tui::Settings::default();
     if let Some(chars) = paste_token_chars {
         settings.paste_token_chars = chars;
     }
-    settings
+    if let Some(items) = status_line {
+        settings.status_line = items
+            .parse()
+            .map_err(|e| anyhow!("AXON_STATUS_LINE: {e}"))?;
+    }
+    Ok(settings)
 }
 
 #[cfg(test)]
@@ -141,7 +149,13 @@ mod tests {
 
     #[test]
     fn tui_settings_keep_the_default_unless_the_config_sets_it() {
-        assert_eq!(tui_settings(None).paste_token_chars, 1000);
-        assert_eq!(tui_settings(Some(50)).paste_token_chars, 50);
+        let defaults = tui_settings(None, None).unwrap();
+        assert_eq!(defaults.paste_token_chars, 1000);
+        assert_eq!(defaults.status_line, axon_tui::StatusLine::default());
+        let set = tui_settings(Some(50), Some("none".into())).unwrap();
+        assert_eq!(set.paste_token_chars, 50);
+        assert_ne!(set.status_line, defaults.status_line);
+        let err = tui_settings(None, Some("contxt".into())).unwrap_err();
+        assert!(err.to_string().starts_with("AXON_STATUS_LINE: "), "{err}");
     }
 }

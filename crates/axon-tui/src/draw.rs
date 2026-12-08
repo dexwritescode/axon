@@ -1,5 +1,6 @@
 //! Drawing with ratatui on the full screen: the history pane (logo, finished
-//! lines, the streaming reply), the activity row, a separator and the input.
+//! lines, the streaming reply), the activity row, a separator, the input, and
+//! the status line below another separator.
 //! While a change waits for approval, its whole diff or command is in the
 //! history and a y/n prompt replaces the input; once answered, the diff is cut
 //! to `COMMITTED_DIFF_ROWS`.
@@ -163,8 +164,8 @@ fn preview(text: &str) -> String {
     out
 }
 
-/// Draw the whole screen: the history, then the activity row, a separator
-/// and the input. Returns the sizes keys need.
+/// Draw the whole screen: the history, then the activity row, a separator,
+/// the input and the status line. Returns the sizes keys need.
 pub(crate) fn screen(frame: &mut Frame, app: &App, history: &[Committed]) -> View {
     let area = frame.area();
     let width = usize::from(area.width.max(1));
@@ -179,13 +180,28 @@ pub(crate) fn screen(frame: &mut Frame, app: &App, history: &[Committed]) -> Vie
             (lines, Some(cursor))
         }
     };
-    let [history_area, _, activity_area, separator_area, input_area] = Layout::vertical([
+    // The status line and the separator above it, unless the rows above
+    // need the room: a gap, the activity, a separator and the input.
+    let fits = usize::from(area.height) >= 3 + input.len() + 2;
+    let status_rows = match fits && !app.settings.status_line.is_empty() {
+        true => 2,
+        false => 0,
+    };
+    let [
+        history_area,
+        _,
+        activity_area,
+        separator_area,
+        input_area,
+        status_area,
+    ] = Layout::vertical([
         Constraint::Fill(1),
         Constraint::Length(1),
         // Always there, so the history doesn't move when a turn starts or ends.
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(input.len() as u16),
+        Constraint::Length(status_rows),
     ])
     .areas(area);
 
@@ -194,17 +210,19 @@ pub(crate) fn screen(frame: &mut Frame, app: &App, history: &[Committed]) -> Vie
         input_top,
         ..history_pane(frame, history_area, app, history)
     };
-    let status = match (&app.turn, &app.finished) {
+    let activity_line = match (&app.turn, &app.finished) {
         (Some(turn), _) => activity(turn),
-        (None, Some(finished)) => finished_line(finished, app.context_limit),
+        (None, Some(finished)) => finished_line(finished),
         (None, None) => Line::default(),
     };
-    frame.render_widget(status, activity_area);
-    frame.render_widget(
-        Line::from("─".repeat(width)).fg(theme::MUTED),
-        separator_area,
-    );
+    frame.render_widget(activity_line, activity_area);
+    let separator = Line::from("─".repeat(width)).fg(theme::MUTED);
+    frame.render_widget(&separator, separator_area);
     frame.render_widget(Paragraph::new(input), input_area);
+    if status_rows > 0 {
+        let text = Text::from(vec![separator, app.settings.status_line.line(app)]);
+        frame.render_widget(text, status_area);
+    }
     if let Some(cursor) = cursor {
         frame.set_cursor_position(Position::new(
             input_area.x + cursor.x,
@@ -352,7 +370,7 @@ fn activity(turn: &Turn) -> Line<'static> {
 }
 
 /// The activity row once a turn has ended.
-fn finished_line(finished: &Finished, context_limit: Option<u64>) -> Line<'static> {
+fn finished_line(finished: &Finished) -> Line<'static> {
     let (color, mark, word) = match finished.stop {
         _ if finished.failed => (theme::ERROR, '✗', "Failed"),
         StopReason::EndTurn => (theme::DONE, '✓', "Finished"),
@@ -361,12 +379,7 @@ fn finished_line(finished: &Finished, context_limit: Option<u64>) -> Line<'stati
     };
     let at = finished.at.format("%H:%M");
     let took = elapsed(finished.took);
-    let context = match context_limit {
-        Some(tokens) if tokens >= 1000 => format!(" · {}k context", tokens / 1000),
-        Some(tokens) => format!(" · {tokens} context"),
-        None => String::new(),
-    };
-    status(color, mark, format!("{word} at {at} · {took}{context}"))
+    status(color, mark, format!("{word} at {at} · {took}"))
 }
 
 /// A coloured mark, then muted text.
@@ -464,6 +477,10 @@ mod tests {
         App {
             input: input.into(),
             streaming_text: streaming_text.into(),
+            settings: crate::Settings {
+                status_line: "none".parse().unwrap(),
+                ..Default::default()
+            },
             ..App::default()
         }
     }
@@ -624,23 +641,63 @@ mod tests {
         assert_eq!(screen.buffer[(0, 11)].fg, theme::ERROR);
     }
 
+    /// The app with the status line as it is by default.
+    fn status_app(input: &str) -> App {
+        App {
+            context_used: Some(48_600),
+            context_limit: Some(65_536),
+            settings: Default::default(),
+            ..app("", input)
+        }
+    }
+
     #[test]
-    fn the_finished_line_shows_the_context_limit_when_known() {
-        let mut app = app("", "");
-        app.context_limit = Some(262_144);
-        app.finished = Some(Finished {
-            stop: StopReason::EndTurn,
-            at: chrono::TimeZone::with_ymd_and_hms(&chrono::Local, 2026, 11, 17, 14, 32, 0)
-                .unwrap(),
-            took: Duration::from_millis(125_400),
-            failed: false,
-        });
-        let screen = render(&app, &[], 60, 14);
+    fn the_status_line_is_below_the_input_after_a_separator() {
+        let screen = render(&status_app("hi"), &[], 40, 14);
 
         assert_eq!(
-            screen.rows[11],
-            "✓ Finished at 14:32 · 2m 5s · 262k context"
+            screen.rows[10..],
+            [
+                "─".repeat(40).as_str(),
+                "> hi",
+                "─".repeat(40).as_str(),
+                "  48k / 65k context · 74 %"
+            ]
         );
+        assert_eq!(screen.buffer[(2, 13)].fg, theme::MUTED);
+        assert_eq!(screen.cursor, Position::new(4, 11));
+    }
+
+    #[test]
+    fn the_status_line_stays_while_approval_is_asked_and_is_cut_when_narrow() {
+        let mut app = status_app("");
+        app.approval = Some(7);
+        let screen = render(&app, &[], 12, 14);
+
+        assert!(screen.rows[11].starts_with("  [y] accept"));
+        assert_eq!(screen.rows[13], "  48k / 65k");
+    }
+
+    #[test]
+    fn a_short_screen_gives_the_status_lines_rows_to_the_input() {
+        let app = status_app("a\nb\nc");
+
+        let fits = render(&app, &[], 40, 8);
+        assert_eq!(fits.rows[5], "  c");
+        assert_eq!(fits.rows[7], "  48k / 65k context · 74 %");
+        let short = render(&app, &[], 40, 7);
+        assert_eq!(short.rows[6], "  c");
+        assert_eq!(short.cursor.y, 6);
+    }
+
+    #[test]
+    fn the_status_line_keeps_its_row_before_it_has_anything_to_show() {
+        let mut app = status_app("hi");
+        app.context_used = None;
+        let screen = render(&app, &[], 40, 14);
+
+        assert_eq!(screen.rows[11], "> hi");
+        assert_eq!(screen.rows[13], "");
     }
 
     #[test]

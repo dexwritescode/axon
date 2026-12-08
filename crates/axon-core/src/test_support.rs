@@ -258,7 +258,7 @@ async fn spawn_mcp_saving(
                 event = all.recv() => event,
             };
             match event {
-                Some(Event::ToolCallStreaming { .. }) => {}
+                Some(Event::ToolCallStreaming { .. } | Event::ContextUsed { .. }) => {}
                 Some(event) => {
                     if tx.send(event).await.is_err() {
                         break;
@@ -283,7 +283,8 @@ pub(crate) fn delta(text: &str) -> Event {
     Event::TextDelta { text: text.into() }
 }
 
-/// Send a prompt and collect events up to and including `TurnEnded`.
+/// Send a prompt and collect events up to and including `TurnEnded`, but
+/// for `ContextUsed`.
 pub(crate) async fn prompt(handle: &mut SessionHandle, text: &str) -> Vec<Event> {
     prompt_answering(handle, text, None).await
 }
@@ -316,6 +317,9 @@ pub(crate) async fn prompt_replying(
         .unwrap();
     let mut events = Vec::new();
     while let Some(event) = handle.events.recv().await {
+        if matches!(event, Event::ContextUsed { .. }) {
+            continue;
+        }
         for command in reply(&event) {
             handle.commands.send(command).await.unwrap();
         }

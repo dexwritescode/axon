@@ -942,6 +942,8 @@ mod tests {
             store,
             Default::default(),
         );
+        // ContextLimit and ContextUsed.
+        handle.events.recv().await;
         handle.events.recv().await;
         handle
             .commands
