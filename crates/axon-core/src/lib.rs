@@ -164,6 +164,7 @@ impl SessionFactory for CoreFactory {
                 seen: Default::default(),
                 background: Default::default(),
                 used: Default::default(),
+                keep_exchanges: self.config.compact_keep_exchanges,
                 context: Context::new(Box::new(move || {
                     let (http, base_url) = (http.clone(), base_url.clone());
                     let (api_key, model) = (api_key.clone(), model.clone());

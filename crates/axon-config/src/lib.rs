@@ -266,6 +266,13 @@ fn model(lookup: impl Fn(&str) -> Option<String>) -> Result<ModelConfig, ConfigE
             format!("not a whole number of seconds: {timeout}"),
         )
     })?;
+    let keep = var("AXON_COMPACT_KEEP_EXCHANGES", "1");
+    let compact_keep_exchanges = keep.parse().map_err(|_| {
+        invalid(
+            "AXON_COMPACT_KEEP_EXCHANGES",
+            format!("not a whole number: {keep}"),
+        )
+    })?;
     Ok(ModelConfig {
         backend,
         base_url: var("OPENAI_BASE_URL", "http://localhost:1234/v1"),
@@ -276,6 +283,7 @@ fn model(lookup: impl Fn(&str) -> Option<String>) -> Result<ModelConfig, ConfigE
         reasoning_effort,
         // 0 means no limit.
         request_timeout: (timeout > 0).then(|| Duration::from_secs(timeout)),
+        compact_keep_exchanges,
     })
 }
 
@@ -522,6 +530,7 @@ mod tests {
         assert_eq!(config.max_tokens, 16384);
         assert_eq!(config.reasoning_effort, None);
         assert_eq!(config.request_timeout, Some(Duration::from_secs(300)));
+        assert_eq!(config.compact_keep_exchanges, 1);
     }
 
     #[test]
@@ -533,6 +542,7 @@ mod tests {
             "AXON_BACKEND" => Some("ollama".into()),
             "AXON_REASONING_EFFORT" => Some("none".into()),
             "AXON_REQUEST_TIMEOUT_SECS" => Some("60".into()),
+            "AXON_COMPACT_KEEP_EXCHANGES" => Some("3".into()),
             _ => Some(format!("{name}-value")),
         })
         .unwrap();
@@ -551,6 +561,7 @@ mod tests {
         assert_eq!(config.backend, Backend::Ollama);
         assert_eq!(config.reasoning_effort, Some(ReasoningEffort::None));
         assert_eq!(config.request_timeout, Some(Duration::from_secs(60)));
+        assert_eq!(config.compact_keep_exchanges, 3);
     }
 
     #[test]
@@ -582,6 +593,16 @@ mod tests {
         assert_eq!(
             err.unwrap_err().to_string(),
             "AXON_MAX_TOKENS: not a whole number: lots"
+        );
+    }
+
+    #[test]
+    fn a_bad_number_of_exchanges_to_keep_is_an_error() {
+        let err = model(|name| (name == "AXON_COMPACT_KEEP_EXCHANGES").then(|| "-1".into()));
+
+        assert_eq!(
+            err.unwrap_err().to_string(),
+            "AXON_COMPACT_KEEP_EXCHANGES: not a whole number: -1"
         );
     }
 

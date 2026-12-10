@@ -28,7 +28,7 @@ const CANCELLED: &str = "cancelled by user";
 const REJECTED: &str = "the user rejected this tool call";
 const SKIPPED: &str = "not run: the user rejected an earlier tool call";
 const NO_ANSWER: &str = "The user didn't answer.";
-const EMPTY: &str = "Your last reply was empty: no text and no tool call. \
+pub(crate) const EMPTY: &str = "Your last reply was empty: no text and no tool call. \
     If you meant to call a tool, call it now; otherwise give your answer.";
 
 /// The user's answer to the `ApprovalRequested` or `QuestionAsked` event of
@@ -66,6 +66,9 @@ pub(crate) struct Agent {
     /// The last request's size, as the server measured it; None before one
     /// does, or after compaction.
     pub(crate) used: Mutex<Option<Used>>,
+    /// Exchanges at the end of the history that compaction keeps word for
+    /// word, at most.
+    pub(crate) keep_exchanges: usize,
     /// The model's context size.
     pub(crate) context: Context,
 }

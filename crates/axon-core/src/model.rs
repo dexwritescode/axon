@@ -61,6 +61,9 @@ pub struct ModelConfig {
     /// Longest one model request may take, from sending it to the reply's
     /// end; `None` for no limit.
     pub request_timeout: Option<Duration>,
+    /// Exchanges at the end of the history that compaction keeps word for
+    /// word; at most, see `docs/compaction.md`.
+    pub compact_keep_exchanges: usize,
 }
 
 impl fmt::Debug for ModelConfig {
@@ -74,6 +77,7 @@ impl fmt::Debug for ModelConfig {
             .field("max_tokens", &self.max_tokens)
             .field("reasoning_effort", &self.reasoning_effort)
             .field("request_timeout", &self.request_timeout)
+            .field("compact_keep_exchanges", &self.compact_keep_exchanges)
             .finish()
     }
 }

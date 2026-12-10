@@ -16,6 +16,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::compact::Summary;
+
 /// Upgrades an entry, as JSON, from the format before a version.
 type Migration = (&'static str, fn(Value) -> Value);
 
@@ -49,9 +51,12 @@ enum Kind {
     Message {
         message: ChatCompletionRequestMessage,
     },
-    /// The history so far was replaced by this summary of it.
+    /// The history so far was replaced by this summary of it, followed by
+    /// its last `kept` messages.
     Compacted {
         summary: String,
+        #[serde(default)]
+        kept: usize,
     },
 }
 
@@ -60,7 +65,7 @@ enum Kind {
 pub(crate) struct Turn {
     prompt: String,
     /// The summary that replaced the history before this turn.
-    pub(crate) compacted: Option<String>,
+    pub(crate) compacted: Option<Summary>,
     events: Vec<Event>,
     pub(crate) messages: Vec<ChatCompletionRequestMessage>,
 }
@@ -197,8 +202,11 @@ impl Store {
             });
         }
         // Before the prompt: a turn cut off mid-write keeps it.
-        if let Some(summary) = turn.compacted {
-            kinds.push(Kind::Compacted { summary });
+        if let Some(Summary { text, kept }) = turn.compacted {
+            kinds.push(Kind::Compacted {
+                summary: text,
+                kept,
+            });
         }
         kinds.push(Kind::Prompt { text: turn.prompt });
         kinds.extend(
@@ -406,7 +414,12 @@ fn read(text: &str, path: &Path) -> Result<Read> {
                 saved.past.push(Past::Event(event));
             }
             Kind::Message { message } => saved.history.push(message),
-            Kind::Compacted { summary } => saved.history = crate::compact::history(&summary),
+            Kind::Compacted { summary, kept } => {
+                let start = saved.history.len().saturating_sub(kept);
+                let kept = saved.history.split_off(start);
+                saved.history = crate::compact::history(&summary);
+                saved.history.extend(kept);
+            }
         }
         last = Some(entry.id);
     }
@@ -608,6 +621,14 @@ mod tests {
 
     fn new_store(root: &Path) -> Store {
         Store::new(root, Path::new("/work/app"), "test-model")
+    }
+
+    #[test]
+    fn a_summary_saved_before_exchanges_were_kept_keeps_none() {
+        let kind: Kind =
+            serde_json::from_value(json!({"type": "compacted", "summary": "s"})).unwrap();
+
+        assert!(matches!(kind, Kind::Compacted { kept: 0, .. }), "{kind:?}");
     }
 
     #[test]

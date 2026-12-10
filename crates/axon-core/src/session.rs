@@ -8,6 +8,7 @@ use axon_protocol::{Command, Event, SessionHandle, StopReason};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::compact::Summary;
 use crate::mcp::Started;
 use crate::store::{Saved, Store, Turn};
 use crate::turn::{Agent, Answer, UserReply};
@@ -116,8 +117,11 @@ async fn run(
                     &mut record,
                 )
                 .await;
-                // Compacted, the history is the summary pair, then the prompt.
-                let before = if compacted.is_some() { 2 } else { before };
+                // Compacted, the history is the summary pair, the messages
+                // kept, then the prompt.
+                let before = compacted
+                    .as_ref()
+                    .map_or(before, |summary| 2 + summary.kept);
                 record.compacted = compacted;
                 let mut ending = Vec::new();
                 let stop = match result {
@@ -181,7 +185,7 @@ async fn turn(
     commands: &mut mpsc::Receiver<Command>,
     events: &mpsc::Sender<Event>,
     record: &mut Turn,
-) -> (Result<StopReason>, Option<String>) {
+) -> (Result<StopReason>, Option<Summary>) {
     let cancel = CancellationToken::new();
     let (answer, mut answers) = mpsc::unbounded_channel();
     let (turn_events, mut from_turn) = mpsc::channel(EVENT_BUFFER);
@@ -696,6 +700,206 @@ mod tests {
             "{message}"
         );
         assert_eq!(sent_messages(&server).await[2].as_array().unwrap().len(), 3);
+    }
+
+    fn user(text: &str) -> serde_json::Value {
+        json!({"role": "user", "content": text})
+    }
+
+    fn assistant(text: &str) -> serde_json::Value {
+        json!({"role": "assistant", "content": text})
+    }
+
+    fn summary(text: &str) -> serde_json::Value {
+        user(&format!("[Summary of the conversation so far]\n{text}"))
+    }
+
+    /// The messages of a summary request between the system prompt and the
+    /// instruction.
+    fn summarized(request: &serde_json::Value) -> Vec<serde_json::Value> {
+        assert!(is_summary_request(request), "{request}");
+        let messages = request["messages"].as_array().unwrap();
+        messages[1..messages.len() - 1].to_vec()
+    }
+
+    /// Prompts with these replies, under a limit of 1000 tokens, keeping
+    /// `keep` exchanges: the requests sent, and the history saved.
+    async fn compacting(
+        keep: usize,
+        replies: Vec<wiremock::ResponseTemplate>,
+        prompts: &[&str],
+    ) -> (Vec<serde_json::Value>, serde_json::Value) {
+        let server = MockServer::start().await;
+        for reply in replies {
+            respond(&server, reply).await;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path(), cwd.path(), "test-model");
+        let mut agent = agent(&server, cwd.path());
+        agent.keep_exchanges = keep;
+        let mut handle = spawn_limited(agent, 1000, store, ()).await;
+        for text in prompts {
+            prompt(&mut handle, text).await;
+        }
+        drop(handle.commands);
+        while handle.events.recv().await.is_some() {}
+        let (_, saved) = open(root.path(), cwd.path());
+        let saved = serde_json::to_value(&saved.history).unwrap();
+        (requests(&server).await, saved)
+    }
+
+    /// Two exchanges, the second taking the history over 75 %, then a
+    /// third prompt.
+    fn two_exchanges(second: &str) -> Vec<wiremock::ResponseTemplate> {
+        vec![
+            reply_using(&["Paris or Rome?"], 100),
+            reply_using(&[second], 800),
+            reply(&["Planning a trip to Paris or Rome."]),
+            reply(&["Booked."]),
+        ]
+    }
+
+    #[tokio::test]
+    async fn the_last_exchange_is_kept_word_for_word_after_the_summary() {
+        let prompts = ["plan a trip", "which is cheaper?", "book it"];
+        // Asking for more than there are keeps all but the one summarized.
+        for keep in [1, 5] {
+            let (sent, saved) = compacting(keep, two_exchanges("Rome."), &prompts).await;
+
+            assert_eq!(sent.len(), 4);
+            assert_eq!(
+                summarized(&sent[2]),
+                [user("plan a trip"), assistant("Paris or Rome?")]
+            );
+            let compacted = json!([
+                summary("Planning a trip to Paris or Rome."),
+                assistant("Ok."),
+                user("which is cheaper?"),
+                assistant("Rome."),
+                user("book it"),
+            ]);
+            assert_eq!(
+                sent[3]["messages"].as_array().unwrap()[1..],
+                *compacted.as_array().unwrap()
+            );
+            // A resumed session starts from the same history.
+            let mut expected = compacted.as_array().unwrap().clone();
+            expected.push(assistant("Booked."));
+            assert_eq!(saved, json!(expected), "keep {keep}");
+        }
+    }
+
+    #[tokio::test]
+    async fn keeping_no_exchanges_summarizes_them_all() {
+        let prompts = ["plan a trip", "which is cheaper?", "book it"];
+        let (sent, _) = compacting(0, two_exchanges("Rome."), &prompts).await;
+
+        assert_eq!(
+            summarized(&sent[2]),
+            [
+                user("plan a trip"),
+                assistant("Paris or Rome?"),
+                user("which is cheaper?"),
+                assistant("Rome."),
+            ]
+        );
+        assert_eq!(
+            sent[3]["messages"].as_array().unwrap()[1..],
+            [
+                summary("Planning a trip to Paris or Rome."),
+                assistant("Ok."),
+                user("book it"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_exchange_over_a_quarter_of_the_limit_is_summarized_too() {
+        let prompts = ["plan a trip", "which is cheaper?", "book it"];
+        // About 340 tokens estimated, over 250.
+        let long = "Rome. ".repeat(170);
+        let (sent, _) = compacting(1, two_exchanges(&long), &prompts).await;
+
+        assert_eq!(summarized(&sent[2]).len(), 4);
+        assert_eq!(sent[3]["messages"].as_array().unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_second_compaction_sums_up_the_first_summary_with_what_followed() {
+        let mut replies = two_exchanges("Rome.");
+        replies.pop();
+        replies.extend([
+            reply_using(&["Booked."], 800),
+            reply(&["Trip to Rome booked."]),
+            reply(&["You're welcome."]),
+        ]);
+        let prompts = ["plan a trip", "which is cheaper?", "book it", "thanks"];
+        // The first summary isn't an exchange: keeping 2 still summarizes one.
+        for keep in [1, 2] {
+            let (sent, saved) = compacting(keep, replies.clone(), &prompts).await;
+
+            assert_eq!(sent.len(), 6);
+            assert_eq!(
+                summarized(&sent[4]),
+                [
+                    summary("Planning a trip to Paris or Rome."),
+                    assistant("Ok."),
+                    user("which is cheaper?"),
+                    assistant("Rome."),
+                ]
+            );
+            assert_eq!(
+                saved,
+                json!([
+                    summary("Trip to Rome booked."),
+                    assistant("Ok."),
+                    user("book it"),
+                    assistant("Booked."),
+                    user("thanks"),
+                    assistant("You're welcome."),
+                ]),
+                "keep {keep}"
+            );
+        }
+    }
+
+    /// A file read, its turn measured at `tokens` of a 1000-token limit,
+    /// then a prompt: the summary request.
+    async fn summarizing_a_read(tokens: u64) -> serde_json::Value {
+        let server = MockServer::start().await;
+        let call = tool_calls(&[("c1", "read_file", r#"{"path":"notes.txt"}"#)]);
+        respond(&server, call).await;
+        respond(&server, reply_using(&["Noted."], tokens)).await;
+        respond(&server, reply(&["Summary."])).await;
+        respond(&server, reply(&["Done."])).await;
+        let root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        std::fs::write(
+            cwd.path().join("notes.txt"),
+            "a line of notes\n".repeat(100),
+        )
+        .unwrap();
+        let store = Store::new(root.path(), cwd.path(), "test-model");
+        let mut handle = spawn_limited(agent(&server, cwd.path()), 1000, store, ()).await;
+        prompt(&mut handle, "read my notes").await;
+        prompt(&mut handle, "go on").await;
+        requests(&server).await.remove(2)
+    }
+
+    #[tokio::test]
+    async fn tool_output_is_shortened_in_a_summary_request_over_nine_tenths_of_the_limit() {
+        let roomy = summarizing_a_read(800).await;
+        let full = summarizing_a_read(950).await;
+
+        let output = |request: &serde_json::Value| {
+            summarized(request)[2]["content"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        assert!(output(&roomy).contains("a line of notes"), "{roomy}");
+        assert_eq!(output(&full), "[output of read_file removed]");
     }
 
     #[tokio::test]

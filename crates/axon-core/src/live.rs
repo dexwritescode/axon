@@ -30,6 +30,7 @@ fn live_config() -> model::ModelConfig {
         max_tokens: 4096,
         reasoning_effort: None,
         request_timeout: None,
+        compact_keep_exchanges: 1,
     }
 }
 
