@@ -113,21 +113,26 @@ async fn a_prompt_runs_a_turn_with_a_tool_call_through_the_binary() {
                 ContentBlock::Text(text) => format!("message {}", text.text),
                 other => format!("message {other:?}"),
             },
+            SessionUpdate::AvailableCommandsUpdate(update) => {
+                let names: Vec<_> = update.available_commands.iter().map(|c| &c.name).collect();
+                format!("commands {names:?}")
+            }
             other => format!("{other:?}"),
         });
     }
-    assert_eq!(seen.len(), 3, "{seen:#?}");
+    assert_eq!(seen.len(), 4, "{seen:#?}");
+    assert_eq!(seen[0], r#"commands ["compact"]"#);
     assert_eq!(
-        seen[0],
+        seen[1],
         format!("call read_file {:?}", ToolCallStatus::InProgress)
     );
     assert!(
-        seen[1].starts_with(&format!("update Some({:?})", ToolCallStatus::Completed)),
+        seen[2].starts_with(&format!("update Some({:?})", ToolCallStatus::Completed)),
         "{}",
-        seen[1]
+        seen[2]
     );
-    assert!(seen[1].contains("milk"), "{}", seen[1]);
-    assert_eq!(seen[2], "message Buy milk.");
+    assert!(seen[2].contains("milk"), "{}", seen[2]);
+    assert_eq!(seen[3], "message Buy milk.");
 }
 
 #[tokio::test]

@@ -224,7 +224,7 @@ async fn step(
 /// Send `prompt` in full; its history line shows long pastes as labels.
 async fn submit(commands: &mpsc::Sender<Command>, prompt: &Prompt) -> Option<Committed> {
     let text = prompt.expanded();
-    commands.send(Command::Prompt { text }).await.ok()?;
+    commands.send(Command::from_input(text)).await.ok()?;
     Some(Committed::User(prompt.shown()))
 }
 
@@ -261,6 +261,21 @@ mod tests {
 
         assert_eq!(committed, Some(vec![Committed::User("hi".into())]));
         assert!(matches!(sent.recv().await, Some(Command::Prompt { text }) if text == "hi"));
+    }
+
+    #[tokio::test]
+    async fn slash_compact_sends_a_compact_command() {
+        let (commands, mut sent) = mpsc::channel(1);
+        let mut app = app_with_input("/compact the I2C findings");
+
+        let committed = step(&mut app, &commands, key(KeyCode::Enter)).await;
+
+        let shown = Committed::User("/compact the I2C findings".into());
+        assert_eq!(committed, Some(vec![shown]));
+        assert!(matches!(
+            sent.recv().await,
+            Some(Command::Compact { focus: Some(focus) }) if focus == "the I2C findings"
+        ));
     }
 
     #[tokio::test]

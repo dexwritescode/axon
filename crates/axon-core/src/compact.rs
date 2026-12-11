@@ -133,18 +133,71 @@ fn tool_name(history: &[ChatCompletionRequestMessage], id: &str) -> String {
         .unwrap_or_else(|| "tool".into())
 }
 
+/// How a compaction runs.
+pub(crate) struct Plan<'a> {
+    /// Messages at the end of the history that stay as they are and aren't
+    /// summarized: the prompt, or the turn so far.
+    pub(crate) tail: usize,
+    /// Exchanges before those to keep word for word, at most.
+    pub(crate) keep: usize,
+    /// What the user asked the summary to pay attention to.
+    pub(crate) focus: Option<&'a str>,
+}
+
+/// Whether `messages` hold an exchange, which a summary would sum up.
+pub(crate) fn has_exchange(messages: &[ChatCompletionRequestMessage]) -> bool {
+    messages.iter().any(starts_exchange)
+}
+
+/// Where `past` is cut: what comes before is summarized, the rest kept
+/// word for word. Up to `keep` exchanges are kept, but never all of them,
+/// and with a `limit` only as many as fit in a quarter of it, so the
+/// history isn't full again at the next prompt.
+fn cut(past: &[ChatCompletionRequestMessage], keep: usize, limit: Option<u64>) -> usize {
+    let starts: Vec<usize> = past
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| starts_exchange(message))
+        .map(|(i, _)| i)
+        .collect();
+    let mut keep = keep.min(starts.len().saturating_sub(1));
+    if let Some(limit) = limit {
+        while keep > 0 && estimate(&past[starts[starts.len() - keep]..]) > limit / 4 {
+            keep -= 1;
+        }
+    }
+    match keep {
+        0 => past.len(),
+        keep => starts[starts.len() - keep],
+    }
+}
+
 impl Agent {
     /// The size in tokens of a request with `history`: as the last request
     /// measured it, plus an estimate of the messages added since (tool
     /// output a cancelled turn left, say); all estimated before one did, or
     /// when the history was cut back since.
     pub(crate) fn size(&self, history: &[ChatCompletionRequestMessage]) -> u64 {
+        self.measured(history)
+            .unwrap_or_else(|| self.estimate(history))
+    }
+
+    /// The size as `size` gives it when a request measured part of it; None
+    /// when it would be all estimated, which reads high: not enough to
+    /// refuse a request on.
+    pub(crate) fn measured(&self, history: &[ChatCompletionRequestMessage]) -> Option<u64> {
         match *self.used.lock().expect("used lock") {
             Some(Used { tokens, messages }) if messages <= history.len() => {
-                tokens + estimate(&history[messages..])
+                Some(tokens + estimate(&history[messages..]))
             }
-            _ => self.estimate(history),
+            _ => None,
         }
+    }
+
+    /// Whether `history` is measured to be over `limit`: a request with it
+    /// can't fit.
+    pub(crate) fn too_big(&self, history: &[ChatCompletionRequestMessage], limit: u64) -> bool {
+        self.measured(history).is_some_and(|size| size > limit)
     }
 
     /// The history was cut back to `len` messages: a size measured with more
@@ -163,36 +216,101 @@ impl Agent {
         tokens(self.system.len() + tools) + estimate(history)
     }
 
-    /// Before a turn, whose prompt ends `history`: if the history before it
-    /// is over 75 % of `limit`, replace it with the model's summary of it,
-    /// keeping its last exchanges word for word, and tell the frontend.
-    /// Returns the summary. A failed summary is reported and the history
-    /// kept; a cancelled one keeps it too.
-    pub(crate) async fn compact(
+    /// Before a turn, whose prompt ends `history`: if the history with it is
+    /// over 75 % of `limit`, compact the part before it, keeping its last
+    /// exchanges. Not
+    /// when it's measured over the limit: the summary request wouldn't fit
+    /// either.
+    pub(crate) async fn compact_if_full(
         &self,
         history: &mut Vec<ChatCompletionRequestMessage>,
         limit: Option<u64>,
         events: &mpsc::Sender<Event>,
         cancel: &CancellationToken,
     ) -> Result<Option<Summary>> {
-        let Some((_, past)) = history.split_last() else {
+        let Some(limit) = limit else {
             return Ok(None);
         };
-        let before = self.size(past);
-        let limit = match limit {
-            Some(limit) if !past.is_empty() && full(before, limit) => limit,
-            _ => return Ok(None),
+        let past = &history[..history.len().saturating_sub(1)];
+        if !full(self.size(history), limit) || self.too_big(past, limit) {
+            return Ok(None);
+        }
+        let plan = Plan {
+            tail: 1,
+            keep: self.keep_exchanges,
+            focus: None,
         };
-        let cut = self.cut(past, limit);
-        // The request is the system prompt and the history up to the cut:
-        // the history's size, by the share of it estimated to come before
-        // the cut.
-        let size = share(before, self.estimate(&past[..cut]), self.estimate(past));
-        let input = fit(&past[..cut], size, limit);
+        self.compact(history, plan, Some(limit), events, cancel)
+            .await
+    }
+
+    /// Between a turn's requests, the turn's messages starting at `start`:
+    /// if the history is over 75 % of `limit`, compact everything before
+    /// the turn and keep the turn as it is. `Some` when it tried, with the
+    /// summary if that worked; the turn tries once.
+    pub(crate) async fn compact_turn_if_full(
+        &self,
+        history: &mut Vec<ChatCompletionRequestMessage>,
+        start: usize,
+        limit: Option<u64>,
+        events: &mpsc::Sender<Event>,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Option<Summary>>> {
+        let Some(limit) = limit else {
+            return Ok(None);
+        };
+        if !full(self.size(history), limit) || !has_exchange(&history[..start]) {
+            return Ok(None);
+        }
+        let plan = Plan {
+            tail: history.len() - start,
+            keep: 0,
+            focus: None,
+        };
+        let summary = self
+            .compact(history, plan, Some(limit), events, cancel)
+            .await?;
+        Ok(Some(summary))
+    }
+
+    /// Replace the history, but for its last `plan.tail` messages, with the
+    /// model's summary of it, keeping up to `plan.keep` exchanges word for
+    /// word, and tell the frontend. Returns the summary; `None` with no
+    /// exchange to summarize. A failed summary is reported and the history
+    /// kept; a cancelled one keeps it too. Without a `limit`, nothing is
+    /// kept or shortened for size.
+    pub(crate) async fn compact(
+        &self,
+        history: &mut Vec<ChatCompletionRequestMessage>,
+        plan: Plan<'_>,
+        limit: Option<u64>,
+        events: &mpsc::Sender<Event>,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Summary>> {
+        let past = &history[..history.len() - plan.tail];
+        if !has_exchange(past) {
+            return Ok(None);
+        }
+        let before = self.size(history);
+        let cut = cut(past, plan.keep, limit);
+        let input = match limit {
+            // The request is the system prompt and the history up to the
+            // cut: the history's size, by the share of it estimated to come
+            // before the cut.
+            Some(limit) => {
+                let size = share(
+                    self.size(past),
+                    self.estimate(&past[..cut]),
+                    self.estimate(past),
+                );
+                fit(&past[..cut], size, limit)
+            }
+            None => past[..cut].to_vec(),
+        };
         let summary = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Ok(None),
-            summary = self.summarize(&input) => summary,
+            summary = self.summarize(&input, plan.focus) => summary,
         };
         let summary = match summary {
             Ok(summary) => summary,
@@ -216,34 +334,22 @@ impl Agent {
         }))
     }
 
-    /// Where `past` is cut: what comes before is summarized, the rest kept
-    /// word for word. Up to `keep_exchanges` exchanges are kept, but never
-    /// all of them, and only as many as fit in a quarter of `limit`, so the
-    /// history isn't full again at the next prompt.
-    fn cut(&self, past: &[ChatCompletionRequestMessage], limit: u64) -> usize {
-        let starts: Vec<usize> = past
-            .iter()
-            .enumerate()
-            .filter(|(_, message)| starts_exchange(message))
-            .map(|(i, _)| i)
-            .collect();
-        let mut keep = self.keep_exchanges.min(starts.len().saturating_sub(1));
-        while keep > 0 && estimate(&past[starts[starts.len() - keep]..]) > limit / 4 {
-            keep -= 1;
-        }
-        match keep {
-            0 => past.len(),
-            keep => starts[starts.len() - keep],
-        }
-    }
-
-    /// The model's summary of `past`.
-    async fn summarize(&self, past: &[ChatCompletionRequestMessage]) -> Result<String> {
+    /// The model's summary of `past`, paying particular attention to
+    /// `focus` if given.
+    async fn summarize(
+        &self,
+        past: &[ChatCompletionRequestMessage],
+        focus: Option<&str>,
+    ) -> Result<String> {
+        let instruction = match focus {
+            Some(focus) => format!("{INSTRUCTION} Pay particular attention to: {focus}"),
+            None => INSTRUCTION.to_string(),
+        };
         let messages =
             std::iter::once(ChatCompletionRequestSystemMessage::from(self.system.clone()).into())
                 .chain(past.iter().cloned())
                 .chain(std::iter::once(
-                    ChatCompletionRequestUserMessage::from(INSTRUCTION).into(),
+                    ChatCompletionRequestUserMessage::from(instruction).into(),
                 ))
                 .collect();
         let mut stream = pin!(self.client.stream_chat(messages, Vec::new()).await?);

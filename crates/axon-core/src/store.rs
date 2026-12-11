@@ -63,7 +63,8 @@ enum Kind {
 /// One turn, kept until it ends and then written at once.
 #[derive(Debug, Default)]
 pub(crate) struct Turn {
-    prompt: String,
+    /// None for a compaction asked for on its own.
+    prompt: Option<String>,
     /// The summary that replaced the history before this turn.
     pub(crate) compacted: Option<Summary>,
     events: Vec<Event>,
@@ -73,7 +74,16 @@ pub(crate) struct Turn {
 impl Turn {
     pub(crate) fn new(prompt: String) -> Self {
         Self {
-            prompt,
+            prompt: Some(prompt),
+            ..Self::default()
+        }
+    }
+
+    /// A compaction the user asked for, outside any turn, and its events.
+    pub(crate) fn compaction(summary: Summary, events: Vec<Event>) -> Self {
+        Self {
+            compacted: Some(summary),
+            events,
             ..Self::default()
         }
     }
@@ -208,7 +218,9 @@ impl Store {
                 kept,
             });
         }
-        kinds.push(Kind::Prompt { text: turn.prompt });
+        if let Some(text) = turn.prompt {
+            kinds.push(Kind::Prompt { text });
+        }
         kinds.extend(
             turn.messages
                 .into_iter()

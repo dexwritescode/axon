@@ -8,14 +8,15 @@ use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::schema::v1::{
-    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, CreateElicitationRequest,
-    Diff, ElicitationAction, ElicitationContentValue, ElicitationFormMode, ElicitationSchema,
+    AgentCapabilities, AvailableCommand, AvailableCommandInput, AvailableCommandsUpdate,
+    CancelNotification, ContentBlock, ContentChunk, CreateElicitationRequest, Diff,
+    ElicitationAction, ElicitationContentValue, ElicitationFormMode, ElicitationSchema,
     ElicitationSessionScope, InitializeRequest, InitializeResponse, McpCapabilities,
     McpServer as AcpMcpServer, NewSessionRequest, NewSessionResponse, PermissionOption,
     PermissionOptionKind, PromptRequest, PromptResponse, RequestPermissionOutcome,
     RequestPermissionRequest, SessionNotification, SessionUpdate, StopReason as AcpStop,
     StringPropertySchema, ToolCall, ToolCallContent, ToolCallId, ToolCallStatus, ToolCallUpdate,
-    ToolCallUpdateFields, ToolKind,
+    ToolCallUpdateFields, ToolKind, UnstructuredCommandInput,
 };
 use agent_client_protocol::{Agent, Client, ConnectTo, ConnectionTo, Error, Stdio};
 use axon_protocol::{
@@ -158,7 +159,11 @@ async fn serve_on(
                             idle: Some(Idle::start(&connection, id.clone(), events)),
                         };
                         lock(&for_new).insert(id.clone(), session);
-                        responder.respond(NewSessionResponse::new(id))
+                        responder.respond(NewSessionResponse::new(id.clone()))?;
+                        connection.send_notification(SessionNotification::new(
+                            id,
+                            SessionUpdate::AvailableCommandsUpdate(commands()),
+                        ))
                     }
                     Err(e) => responder.respond_with_error(internal(e)),
                 }
@@ -252,10 +257,11 @@ impl Prompt<'_> {
     /// Send `text` as a prompt and relay the turn's events until it ends.
     async fn run(&self, text: String, events: &mut Events) -> Result<AcpStop, Error> {
         let ended = || internal("the session ended");
-        self.commands
-            .send(Command::Prompt { text })
-            .await
-            .map_err(|_| ended())?;
+        let command = Command::from_input(text);
+        // Asked for, a compaction says what it did; otherwise ACP has no
+        // message for it.
+        let asked = matches!(command, Command::Compact { .. });
+        self.commands.send(command).await.map_err(|_| ended())?;
         // An event that came while a question waited, handled next.
         let mut next = None;
         loop {
@@ -265,6 +271,9 @@ impl Prompt<'_> {
             };
             match event {
                 Event::TurnEnded { stop } => return Ok(stop_reason(stop)),
+                Event::Compacted { before, after } if asked => self.update(message(format!(
+                    "Context compacted: about {before} → {after} tokens.\n"
+                )))?,
                 Event::TextDelta { text } => self.update(message(text))?,
                 Event::ReasoningDelta { text } => self.update(SessionUpdate::AgentThoughtChunk(
                     ContentChunk::new(text.into()),
@@ -471,6 +480,19 @@ fn internal(message: impl ToString) -> Error {
 
 fn message(text: String) -> SessionUpdate {
     SessionUpdate::AgentMessageChunk(ContentChunk::new(text.into()))
+}
+
+/// The slash commands a client can offer: what `Command::from_input` reads.
+fn commands() -> AvailableCommandsUpdate {
+    AvailableCommandsUpdate::new(vec![
+        AvailableCommand::new(
+            "compact",
+            "Summarize the conversation so far, to free context",
+        )
+        .input(AvailableCommandInput::Unstructured(
+            UnstructuredCommandInput::new("what the summary should keep"),
+        )),
+    ])
 }
 
 /// The prompt's text blocks joined; any other kind of block is an error.
@@ -766,6 +788,14 @@ mod tests {
             .unwrap()
             .session_id
             .to_string();
+        // Every new session first lists the slash commands.
+        let mut updates = updates;
+        let first = tokio::time::timeout(Duration::from_secs(5), updates.recv()).await;
+        let Ok(Some(SessionUpdate::AvailableCommandsUpdate(listed))) = first else {
+            panic!("no commands listed first: {first:?}");
+        };
+        let names: Vec<_> = listed.available_commands.iter().map(|c| &c.name).collect();
+        assert_eq!(names, ["compact"]);
         let core = stub.cores.lock().unwrap().pop().unwrap();
         Test {
             connection,
@@ -986,6 +1016,45 @@ mod tests {
                 ToolKind::Execute,
                 ToolKind::Other,
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn slash_compact_compacts_and_says_so_but_an_automatic_one_says_nothing() {
+        let mut test = start(Answer::Allow).await;
+        let compacted = Event::Compacted {
+            before: 9000,
+            after: 2000,
+        };
+        let pending = test.prompt(&["/compact the I2C findings"]);
+        let Command::Compact { focus } = test.core.next().await else {
+            panic!("not a compaction");
+        };
+        assert_eq!(focus.as_deref(), Some("the I2C findings"));
+        test.core.send(compacted.clone()).await;
+        test.core
+            .send(Event::TurnEnded {
+                stop: StopReason::EndTurn,
+            })
+            .await;
+        response(pending).await.unwrap();
+        let pending = test.prompt(&["hi"]);
+        test.core.next().await;
+        test.core.send(compacted).await;
+        test.core
+            .send(Event::TurnEnded {
+                stop: StopReason::EndTurn,
+            })
+            .await;
+        response(pending).await.unwrap();
+
+        let texts: Vec<_> = test.updates().iter().filter_map(text_of).collect();
+        assert_eq!(
+            texts,
+            [(
+                "message",
+                "Context compacted: about 9000 → 2000 tokens.\n".to_string()
+            )]
         );
     }
 

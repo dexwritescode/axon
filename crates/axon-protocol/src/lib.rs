@@ -20,6 +20,27 @@ pub enum Command {
     /// Answer the `QuestionAsked` event for the tool call with this `id`;
     /// `None` when the user gave no answer or the frontend can't ask.
     Answer { id: u64, answer: Option<String> },
+    /// Compact the conversation now, whatever its size, the summary paying
+    /// particular attention to `focus` if given. Runs like a turn: `Compacted`
+    /// or an `Error`, then `ContextUsed` and `TurnEnded`. Refused during a turn.
+    Compact { focus: Option<String> },
+}
+
+impl Command {
+    /// The command for what the user typed: `/compact [focus]` compacts,
+    /// anything else is a prompt.
+    pub fn from_input(text: String) -> Self {
+        let trimmed = text.trim();
+        match trimmed.strip_prefix("/compact") {
+            Some(rest) if rest.is_empty() || rest.starts_with(char::is_whitespace) => {
+                let focus = rest.trim();
+                Command::Compact {
+                    focus: (!focus.is_empty()).then(|| focus.to_string()),
+                }
+            }
+            _ => Command::Prompt { text },
+        }
+    }
 }
 
 /// Sent by a session to its frontend.
@@ -245,6 +266,24 @@ mod tests {
     fn same<T: Serialize + DeserializeOwned + PartialEq + Debug>(value: T, expected: Value) {
         assert_eq!(serde_json::to_value(&value).unwrap(), expected);
         assert_eq!(serde_json::from_value::<T>(expected).unwrap(), value);
+    }
+
+    #[test]
+    fn slash_compact_is_a_command_and_anything_else_a_prompt() {
+        let compact = |text: &str| match Command::from_input(text.into()) {
+            Command::Compact { focus } => Some(focus),
+            Command::Prompt { .. } => None,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(compact("/compact"), Some(None));
+        assert_eq!(compact(" /compact \n"), Some(None));
+        assert_eq!(
+            compact("/compact  keep the I2C findings "),
+            Some(Some("keep the I2C findings".into()))
+        );
+        assert_eq!(compact("/compacted"), None);
+        assert_eq!(compact("please /compact"), None);
+        assert_eq!(compact("hi"), None);
     }
 
     #[test]

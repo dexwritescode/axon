@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::mem;
 use std::time::{Duration, Instant};
 
-use axon_protocol::{Change, Event, Past, StopReason, ToolResult};
+use axon_protocol::{Change, Command, Event, Past, StopReason, ToolResult};
 use chrono::{DateTime, Local};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 
@@ -334,6 +334,10 @@ impl App {
         if self.is_exit() {
             return Some(Action::Quit);
         }
+        // A command isn't queued: it would merge with the prompts queued.
+        if self.turn.is_some() && self.is_command() {
+            return None;
+        }
         let prompt = self.input.trimmed();
         self.input.clear();
         self.recall = None;
@@ -359,6 +363,14 @@ impl App {
         self.submit();
         self.queued.as_ref()?;
         self.cancel()
+    }
+
+    /// Whether the input is a command for the session, such as `/compact`.
+    fn is_command(&self) -> bool {
+        matches!(
+            Command::from_input(self.input.expanded()),
+            Command::Compact { .. }
+        )
     }
 
     fn is_exit(&self) -> bool {
@@ -973,6 +985,22 @@ mod tests {
             assert_eq!(app.queued.as_ref().map(Prompt::text), Some("first\nnow"));
             assert_eq!(*activity(&app), Activity::Cancelling);
         }
+    }
+
+    #[test]
+    fn a_command_typed_during_a_turn_stays_in_the_input_and_isnt_queued() {
+        let mut app = busy_app();
+        type_text(&mut app, "fix it");
+        app.on_key(key(KeyCode::Enter));
+        type_text(&mut app, "/compact the bug");
+
+        assert_eq!(app.on_key(key(KeyCode::Enter)), None);
+
+        assert_eq!(app.input.expanded(), "/compact the bug");
+        assert_eq!(
+            app.queued.as_ref().map(Prompt::expanded).as_deref(),
+            Some("fix it")
+        );
     }
 
     #[test]

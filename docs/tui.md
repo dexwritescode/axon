@@ -25,6 +25,7 @@ Run `cargo run --bin axon` from the repo's root folder to start the terminal UI.
 | Command | Action |
 | --- | --- |
 | `/exit` (alias `/quit`) | Quit, even during a turn |
+| `/compact [focus]` | Summarize the conversation so far to free context, keeping the last exchange; the summary pays particular attention to `focus` if given. See [Session compaction](compaction.md#compact) |
 
 ## Questions
 
