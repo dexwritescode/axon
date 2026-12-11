@@ -64,6 +64,8 @@ pub struct ModelConfig {
     /// Exchanges at the end of the history that compaction keeps word for
     /// word; at most, see `docs/compaction.md`.
     pub compact_keep_exchanges: usize,
+    /// Model requests one prompt may make before the turn stops.
+    pub max_turn_requests: usize,
 }
 
 impl fmt::Debug for ModelConfig {
@@ -78,6 +80,7 @@ impl fmt::Debug for ModelConfig {
             .field("reasoning_effort", &self.reasoning_effort)
             .field("request_timeout", &self.request_timeout)
             .field("compact_keep_exchanges", &self.compact_keep_exchanges)
+            .field("max_turn_requests", &self.max_turn_requests)
             .finish()
     }
 }
