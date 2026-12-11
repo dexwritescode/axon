@@ -31,6 +31,7 @@ fn live_config() -> model::ModelConfig {
         reasoning_effort: None,
         request_timeout: None,
         compact_keep_exchanges: 1,
+        max_turn_requests: 50,
     }
 }
 

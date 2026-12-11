@@ -31,9 +31,6 @@ use turn::Agent;
 pub use backend::{Backend, ReasoningEffort, UnknownBackend, UnknownReasoningEffort};
 pub use model::{ModelConfig, RequestPause};
 
-/// Model requests per prompt before a turn stops.
-const MAX_TURN_REQUESTS: usize = 25;
-
 /// How long context discovery waits for the server before the session starts without it.
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -162,7 +159,7 @@ impl SessionFactory for CoreFactory {
                 tools,
                 mcp: Default::default(),
                 cwd,
-                max_requests: MAX_TURN_REQUESTS,
+                max_requests: self.config.max_turn_requests,
                 request_pause: self.config.request_pause,
                 seen: Default::default(),
                 background: Default::default(),
@@ -186,7 +183,7 @@ impl SessionFactory for CoreFactory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{api_url, config, delta, end, prompt, reply, respond};
+    use crate::test_support::{api_url, config, delta, end, prompt, reply, respond, tool_calls};
     use axon_protocol::{Event, StopReason};
     use wiremock::MockServer;
     use wiremock::matchers::{method, path};
@@ -263,6 +260,42 @@ mod tests {
             prompt(&mut handle, "hi").await,
             [delta("Hello"), end(StopReason::EndTurn)]
         );
+    }
+
+    #[tokio::test]
+    async fn a_prompt_stops_after_the_configured_number_of_model_requests() {
+        let server = MockServer::start().await;
+        let mut model = config(api_url(&server));
+        model.max_turn_requests = 2;
+        let root = tempfile::tempdir().unwrap();
+        let factory = CoreFactory::new(
+            model,
+            AgentConfig::default(),
+            Box::new(vec![]),
+            root.path().into(),
+        );
+        let mut handle = factory
+            .new_session(".".into(), Resume::New, vec![])
+            .unwrap();
+        assert!(matches!(
+            handle.events.recv().await,
+            Some(Event::ContextLimit { .. })
+        ));
+
+        // A tool call every time, so the model never answers on its own.
+        for _ in 0..3 {
+            respond(&server, tool_calls(&[("c", "list_dir", r#"{"path":"."}"#)])).await;
+        }
+
+        let events = prompt(&mut handle, "go on").await;
+
+        assert_eq!(events.last(), Some(&end(StopReason::MaxTurnRequests)));
+        let sent = server.received_requests().await.unwrap();
+        let chats = sent
+            .iter()
+            .filter(|request| request.url.path() == "/v1/chat/completions")
+            .count();
+        assert_eq!(chats, 2, "{sent:?}");
     }
 
     #[tokio::test]
