@@ -25,7 +25,7 @@ Type a prompt and press Enter. Type `/exit` to quit.
 ## Docs
 
 - [Terminal UI](docs/tui.md): keys, queued prompts, sessions
-- [Configuration](docs/configuration.md): servers, models and other settings
+- [Configuration](docs/configuration.md): servers, models, project instructions (`AGENTS.md`) and other settings
 - [Profiles](docs/profiles.md): custom system prompt, tools and MCP servers
 - [MCP servers](docs/mcp.md): servers for every folder, one folder, or a profile
 - [ACP](docs/acp.md): Zed and other editors, MCP servers

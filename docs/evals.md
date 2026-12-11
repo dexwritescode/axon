@@ -34,6 +34,8 @@ tests = ["test_totals.py"]
 
 Without `rev`, the model starts from the task's `repo/` folder.
 
+An `AGENTS.md` at the top of the folder the model starts in joins its system prompt, as in any session ([Project instructions](configuration.md#project-instructions)).
+
 ## Scoring
 
 - A run that changes nothing fails.
