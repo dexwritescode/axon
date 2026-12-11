@@ -26,7 +26,7 @@ Every field is optional.
 
 | Field | Meaning |
 | --- | --- |
-| `system_prompt` | Replaces Axon's own system prompt |
+| `system_prompt` | Replaces Axon's own system prompt; a folder's [`AGENTS.md`](configuration.md#project-instructions) is still added after it |
 | `tools` | The built-in tools the model gets. Leave it out for all of them; `[]` gives none |
 | `mcp_servers` | MCP servers every session with this profile connects to, by name; see below |
 | `mcp_exclude_scopes` | Scopes whose [MCP servers](mcp.md) this profile's sessions leave out: `"user"`, `"local"` |

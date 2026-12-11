@@ -45,3 +45,7 @@ For example, with a ratio of `0.5` and `30` seconds, a 10 s request is followed 
 | `AXON_SESSIONS_DIR` | `~/.axon/sessions` | Where sessions are saved; see [Terminal UI](tui.md#sessions) |
 | `AXON_PASTE_TOKEN_CHARS` | `1000` | In the terminal UI, pastes longer than this show as one token; see [Terminal UI](tui.md#pastes) |
 | `AXON_STATUS_LINE` | `context` | What the terminal UI shows below the input, or `none`; see [Terminal UI](tui.md#status-line) |
+
+## Project instructions
+
+If the folder a session starts in has an `AGENTS.md`, its text is added to the end of the system prompt under "Project instructions (AGENTS.md)", with a [profile](profiles.md)'s system prompt too. Only that folder is looked at, not its parents. The file is read each time a session starts or is resumed, so edits show from then on. An empty file adds nothing. A session doesn't start if the file can't be read.

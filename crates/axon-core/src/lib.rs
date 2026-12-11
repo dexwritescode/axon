@@ -133,6 +133,14 @@ impl SessionFactory for CoreFactory {
         let cwd = cwd
             .canonicalize()
             .map_err(|e| SessionError::Start(format!("{}: {e}", cwd.display())))?;
+        let system = self
+            .agent
+            .system_prompt
+            .clone()
+            .unwrap_or_else(|| prompt::system(&cwd));
+        let system = prompt::with_instructions(system, &cwd).map_err(|e| {
+            SessionError::Start(format!("{}: {e}", cwd.join(prompt::INSTRUCTIONS).display()))
+        })?;
         let configured = self.mcp.servers(&cwd).map_err(SessionError::Start)?;
         let (store, saved) = Store::open(&self.sessions, &cwd, &self.config.model, &resume)
             .map_err(|e| SessionError::Start(format!("{e:#}")))?
@@ -141,11 +149,6 @@ impl SessionFactory for CoreFactory {
         let base_url = self.config.base_url.clone();
         let api_key = self.config.api_key.clone();
         let model = self.config.model.clone();
-        let system = self
-            .agent
-            .system_prompt
-            .clone()
-            .unwrap_or_else(|| prompt::system(&cwd));
         let tools = tools::enabled(self.agent.tools.as_deref());
         let taken = tools
             .iter()
@@ -287,6 +290,45 @@ mod tests {
             .map(|tool| tool["function"]["name"].as_str().unwrap())
             .collect();
         assert_eq!(names, ["read_file", "grep"]);
+    }
+
+    #[tokio::test]
+    async fn agents_md_in_the_folder_joins_the_system_prompt() {
+        let server = MockServer::start().await;
+        respond(&server, reply(&["Hi"])).await;
+        let agent = AgentConfig {
+            system_prompt: Some("You are BUDDY.".into()),
+            ..AgentConfig::default()
+        };
+        let (factory, _root) = factory_with(api_url(&server), agent, Box::new(vec![]));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("AGENTS.md"), "Stage files by name.\n").unwrap();
+        let mut handle = factory
+            .new_session(dir.path().into(), Resume::New, vec![])
+            .unwrap();
+        handle.events.recv().await;
+
+        prompt(&mut handle, "hi").await;
+
+        let body = first_request(&server).await;
+        assert_eq!(
+            body["messages"][0]["content"],
+            "You are BUDDY.\n\n# Project instructions (AGENTS.md)\n\nStage files by name."
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_agents_md_stops_the_session_from_starting() {
+        let (factory, _root) = factory("http://127.0.0.1:9".into());
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("AGENTS.md")).unwrap();
+
+        let result = factory.new_session(dir.path().into(), Resume::New, vec![]);
+
+        let Err(SessionError::Start(reason)) = result else {
+            panic!("the session started");
+        };
+        assert!(reason.contains("AGENTS.md"), "{reason}");
     }
 
     #[tokio::test]
