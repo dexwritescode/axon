@@ -8,7 +8,7 @@ use axon_protocol::{Command, Event, SessionHandle, StopReason};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::compact::Summary;
+use crate::compact::{Plan, Summary, has_exchange};
 use crate::mcp::Started;
 use crate::store::{Saved, Store, Turn};
 use crate::turn::{Agent, Answer, UserReply};
@@ -155,9 +155,107 @@ async fn run(
                     }
                 }
             }
+            Command::Compact { focus } => {
+                if let Some(tokens) = agent.context.ask().await {
+                    let tokens = Some(tokens);
+                    if events.send(Event::ContextLimit { tokens }).await.is_err() {
+                        return;
+                    }
+                }
+                let cancel = CancellationToken::new();
+                let mut frontend_open = true;
+                let ending = {
+                    let mut work = pin!(compact_now(
+                        &agent,
+                        &mut history,
+                        focus,
+                        &mut store,
+                        &cancel
+                    ));
+                    // Served meanwhile as during a turn: Cancel stops it.
+                    loop {
+                        tokio::select! {
+                            biased;
+                            ending = &mut work => break ending,
+                            command = commands.recv(), if frontend_open => match command {
+                                Some(Command::Cancel) => cancel.cancel(),
+                                Some(Command::Prompt { .. } | Command::Compact { .. }) => {
+                                    let message = "a turn is already running".to_string();
+                                    let _ = events.send(Event::Error { message }).await;
+                                }
+                                Some(Command::Approval { .. } | Command::Answer { .. }) => {}
+                                None => {
+                                    frontend_open = false;
+                                    cancel.cancel();
+                                }
+                            },
+                        }
+                    }
+                };
+                if !frontend_open {
+                    return;
+                }
+                for event in ending {
+                    if events.send(event).await.is_err() {
+                        return;
+                    }
+                }
+            }
             Command::Cancel | Command::Approval { .. } | Command::Answer { .. } => {}
         }
     }
+}
+
+/// `/compact`: compact `history` now, keeping the last exchanges, and save
+/// it. Returns the events to send: `Compacted` or an error, then
+/// `ContextUsed` and `TurnEnded`, `Cancelled` if `cancel` stopped it.
+async fn compact_now(
+    agent: &Agent,
+    history: &mut Vec<ChatCompletionRequestMessage>,
+    focus: Option<String>,
+    store: &mut Store,
+    cancel: &CancellationToken,
+) -> Vec<Event> {
+    let mut ending = Vec::new();
+    if has_exchange(history) {
+        let (sender, mut told) = mpsc::channel(EVENT_BUFFER);
+        let plan = Plan {
+            tail: 0,
+            keep: agent.keep_exchanges,
+            focus: focus.as_deref(),
+        };
+        let limit = agent.context.limit();
+        let result = agent.compact(history, plan, limit, &sender, cancel).await;
+        drop(sender);
+        while let Ok(event) = told.try_recv() {
+            ending.push(event);
+        }
+        match result {
+            Ok(Some(summary)) => {
+                if let Err(e) = store.append(Turn::compaction(summary, ending.clone())) {
+                    let message = format!("could not save the session: {e:#}");
+                    ending.push(Event::Error { message });
+                }
+            }
+            // The failure is told already.
+            Ok(None) => {}
+            Err(e) => ending.push(Event::Error {
+                message: format!("{e:#}"),
+            }),
+        }
+    } else {
+        let message = "nothing to compact yet".to_string();
+        ending.push(Event::Error { message });
+    }
+    let tokens = agent.size(history);
+    ending.push(Event::ContextUsed { tokens });
+    let stop = if cancel.is_cancelled() {
+        StopReason::Cancelled
+    } else {
+        StopReason::EndTurn
+    };
+    ending.push(Event::TurnEnded { stop });
+    ending
 }
 
 /// The user message for prompt `text`: the notices of background commands
@@ -190,12 +288,22 @@ async fn turn(
     let (answer, mut answers) = mpsc::unbounded_channel();
     let (turn_events, mut from_turn) = mpsc::channel(EVENT_BUFFER);
     let mut turn = pin!(async {
-        let compacted = match agent.compact(history, limit, &turn_events, &cancel).await {
+        let mut compacted = match agent
+            .compact_if_full(history, limit, &turn_events, &cancel)
+            .await
+        {
             Ok(compacted) => compacted,
             Err(e) => return (Err(e), None),
         };
         let stop = agent
-            .turn(history, &turn_events, &mut answers, last_call, &cancel)
+            .turn(
+                history,
+                &turn_events,
+                &mut answers,
+                last_call,
+                &cancel,
+                &mut compacted,
+            )
             .await;
         (stop, compacted)
     });
@@ -225,7 +333,7 @@ async fn turn(
                 Some(Command::Answer { id, answer: text }) => {
                     let _ = answer.send(Answer { id, reply: UserReply::Text(text) });
                 }
-                Some(Command::Prompt { .. }) => {
+                Some(Command::Prompt { .. } | Command::Compact { .. }) => {
                     let message = "a turn is already running".to_string();
                     let _ = events.send(Event::Error { message }).await;
                 }
@@ -428,8 +536,9 @@ mod tests {
         prompt(&mut handle, "what do I need?").await;
         let events = prompt(&mut handle, "remind me").await;
 
+        // Before: the 800 measured, and the prompt.
         let after = match events[0] {
-            Event::Compacted { before: 800, after } => after,
+            Event::Compacted { before, after } if before > 800 => after,
             ref other => panic!("not compacted first: {other:?}"),
         };
         // Estimated, with the system prompt and the tools.
@@ -472,7 +581,8 @@ mod tests {
     #[tokio::test]
     async fn a_history_under_three_quarters_of_the_limit_or_with_no_limit_is_kept() {
         let server = MockServer::start().await;
-        respond(&server, reply_using(&["Buy milk."], 750)).await;
+        // Under 75 % with the next prompt.
+        respond(&server, reply_using(&["Buy milk."], 700)).await;
         respond(&server, reply(&["Milk."])).await;
         let root = tempfile::tempdir().unwrap();
         let cwd = tempfile::tempdir().unwrap();
@@ -537,7 +647,7 @@ mod tests {
         });
         let store = Store::new(root.path(), cwd.path(), "test-model");
         // 10 measured is far under 75 %; with the notes read, over it.
-        let mut handle = spawn_limited(agent, 3000, store, ()).await;
+        let mut handle = spawn_limited(agent, 3600, store, ()).await;
 
         prompt(&mut handle, "read my notes").await;
         let events = prompt(&mut handle, "go on").await;
@@ -862,6 +972,276 @@ mod tests {
                 "keep {keep}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_conversation_measured_over_the_limit_is_refused_and_the_prompt_not_kept() {
+        let server = MockServer::start().await;
+        // As if the model were reloaded smaller since.
+        respond(&server, reply_using(&["Hi."], 1500)).await;
+        let root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path(), cwd.path(), "test-model");
+        let mut handle = spawn_limited(agent(&server, cwd.path()), 1000, store, ()).await;
+        prompt(&mut handle, "hi").await;
+
+        let events = prompt(&mut handle, "again").await;
+
+        let Event::Error { message } = &events[0] else {
+            panic!("no error first: {events:?}");
+        };
+        assert!(
+            message.contains("bigger than the model's context (1000)"),
+            "{message}"
+        );
+        assert_eq!(events[1..], [end(StopReason::EndTurn)]);
+        assert_eq!(requests(&server).await.len(), 1);
+        drop(handle.commands);
+        while handle.events.recv().await.is_some() {}
+        let (_, saved) = open(root.path(), cwd.path());
+        assert_eq!(
+            serde_json::to_value(&saved.history).unwrap(),
+            json!([user("hi"), assistant("Hi.")])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_turn_over_three_quarters_compacts_what_came_before_it_once_and_goes_on() {
+        let server = MockServer::start().await;
+        respond(&server, reply_using(&["Noted."], 2500)).await;
+        let read =
+            |id, path: &str| tool_calls(&[(id, "read_file", &format!(r#"{{"path":"{path}"}}"#))]);
+        respond(&server, read("c1", "a.txt")).await;
+        respond(&server, reply(&["The user keeps notes."])).await;
+        respond(&server, read("c2", "b.txt")).await;
+        respond(&server, reply(&["Done."])).await;
+        let root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(cwd.path().join(name), "a line of notes\n".repeat(150)).unwrap();
+        }
+        let store = Store::new(root.path(), cwd.path(), "test-model");
+        let mut handle = spawn_limited(agent(&server, cwd.path()), 4000, store, ()).await;
+        prompt(&mut handle, "remember my notes").await;
+
+        let events = prompt(&mut handle, "read them").await;
+
+        // Compacted after the first read, before the request that follows it.
+        let kinds: Vec<_> = events
+            .iter()
+            .map(|event| match event {
+                Event::ToolCallStarted { .. } => "started",
+                Event::ToolCallFinished { .. } => "finished",
+                Event::Compacted { .. } => "compacted",
+                Event::TextDelta { .. } => "text",
+                Event::TurnEnded { .. } => "end",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "started",
+                "finished",
+                "compacted",
+                "started",
+                "finished",
+                "text",
+                "end"
+            ]
+        );
+        let sent = requests(&server).await;
+        assert_eq!(sent.len(), 5);
+        // Only what came before the turn is summed up, and only once.
+        assert_eq!(
+            summarized(&sent[2]),
+            [user("remember my notes"), assistant("Noted.")]
+        );
+        assert_eq!(sent.iter().filter(|r| is_summary_request(r)).count(), 1);
+        let after = sent[3]["messages"].as_array().unwrap();
+        assert_eq!(
+            after[1..4],
+            [
+                summary("The user keeps notes."),
+                assistant("Ok."),
+                user("read them")
+            ]
+        );
+        assert_eq!(after[5]["role"], "tool");
+        // Saved: a resumed session starts from the summary, then the turn.
+        drop(handle.commands);
+        while handle.events.recv().await.is_some() {}
+        let (_, saved) = open(root.path(), cwd.path());
+        let saved = serde_json::to_value(&saved.history).unwrap();
+        let saved = saved.as_array().unwrap();
+        assert_eq!(saved[..3], after[1..4]);
+        assert_eq!(saved.len(), 8, "{saved:#?}");
+        assert_eq!(saved[7], assistant("Done."));
+    }
+
+    #[tokio::test]
+    async fn a_summary_failing_during_a_turn_is_not_tried_again_in_it() {
+        let server = MockServer::start().await;
+        respond(&server, reply_using(&["Noted."], 2500)).await;
+        let read =
+            |id, path: &str| tool_calls(&[(id, "read_file", &format!(r#"{{"path":"{path}"}}"#))]);
+        respond(&server, read("c1", "a.txt")).await;
+        respond(&server, client_error()).await;
+        respond(&server, read("c2", "b.txt")).await;
+        respond(&server, reply(&["Done."])).await;
+        let root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        std::fs::write(cwd.path().join("a.txt"), "a line of notes\n".repeat(150)).unwrap();
+        // Still over 75 % after it, not over the limit.
+        std::fs::write(cwd.path().join("b.txt"), "a line of notes\n").unwrap();
+        let store = Store::new(root.path(), cwd.path(), "test-model");
+        let mut handle = spawn_limited(agent(&server, cwd.path()), 4000, store, ()).await;
+        prompt(&mut handle, "remember my notes").await;
+
+        let events = prompt(&mut handle, "read them").await;
+
+        let errors = events
+            .iter()
+            .filter(|event| matches!(event, Event::Error { .. }))
+            .count();
+        assert_eq!(errors, 1, "{events:?}");
+        assert_eq!(events.last(), Some(&end(StopReason::EndTurn)));
+        assert_eq!(requests(&server).await.len(), 5);
+    }
+
+    #[tokio::test]
+    async fn slash_compact_can_be_cancelled_and_keeps_the_history() {
+        let server = MockServer::start().await;
+        respond(&server, reply(&["Buy milk."])).await;
+        respond(&server, reply(&["And eggs."])).await;
+        let slow = reply(&["Shopping."]).set_delay(Duration::from_secs(2));
+        respond(&server, slow).await;
+        respond(&server, reply(&["Milk and eggs."])).await;
+        let mut handle = session(&server).await;
+        prompt(&mut handle, "what do I need?").await;
+        prompt(&mut handle, "anything else?").await;
+
+        handle
+            .commands
+            .send(Command::Compact { focus: None })
+            .await
+            .unwrap();
+        handle.commands.send(Command::Cancel).await.unwrap();
+        let mut events = Vec::new();
+        while let Some(event) = handle.events.recv().await {
+            let done = matches!(event, Event::TurnEnded { .. });
+            if !matches!(event, Event::ContextUsed { .. }) {
+                events.push(event);
+            }
+            if done {
+                break;
+            }
+        }
+        prompt(&mut handle, "so?").await;
+
+        assert_eq!(events, [end(StopReason::Cancelled)]);
+        let last = sent_messages(&server).await.pop().unwrap();
+        assert_eq!(last.as_array().unwrap().len(), 5, "{last}");
+    }
+
+    /// Send `/compact` with `focus`: the events up to `TurnEnded`, but
+    /// `ContextUsed`.
+    async fn compact(handle: &mut SessionHandle, focus: Option<&str>) -> Vec<Event> {
+        let focus = focus.map(String::from);
+        handle
+            .commands
+            .send(Command::Compact { focus })
+            .await
+            .unwrap();
+        let mut events = Vec::new();
+        while let Some(event) = handle.events.recv().await {
+            let done = matches!(event, Event::TurnEnded { .. });
+            if !matches!(event, Event::ContextUsed { .. }) {
+                events.push(event);
+            }
+            if done {
+                break;
+            }
+        }
+        events
+    }
+
+    #[tokio::test]
+    async fn slash_compact_compacts_now_with_its_focus_and_keeps_the_last_exchange() {
+        let server = MockServer::start().await;
+        respond(&server, reply(&["Buy milk."])).await;
+        respond(&server, reply(&["And eggs."])).await;
+        respond(&server, reply(&["Shopping: milk."])).await;
+        respond(&server, reply(&["Milk and eggs."])).await;
+        let root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path(), cwd.path(), "test-model");
+        let mut handle =
+            spawn_saving(agent(&server, cwd.path()), store, Saved::default(), ()).await;
+        prompt(&mut handle, "what do I need?").await;
+        prompt(&mut handle, "anything else?").await;
+
+        let events = compact(&mut handle, Some("the shopping list")).await;
+        prompt(&mut handle, "so?").await;
+
+        assert!(matches!(events[0], Event::Compacted { .. }), "{events:?}");
+        assert_eq!(events[1..], [end(StopReason::EndTurn)]);
+        let sent = requests(&server).await;
+        assert_eq!(
+            summarized(&sent[2]),
+            [user("what do I need?"), assistant("Buy milk.")]
+        );
+        let instruction = sent[2]["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            instruction.ends_with("Pay particular attention to: the shopping list"),
+            "{instruction}"
+        );
+        let compacted = [
+            summary("Shopping: milk."),
+            assistant("Ok."),
+            user("anything else?"),
+            assistant("And eggs."),
+            user("so?"),
+        ];
+        assert_eq!(sent[3]["messages"].as_array().unwrap()[1..], compacted);
+        // Saved, with the line it showed.
+        drop(handle.commands);
+        while handle.events.recv().await.is_some() {}
+        let (_, saved) = open(root.path(), cwd.path());
+        let mut expected = compacted.to_vec();
+        expected.push(assistant("Milk and eggs."));
+        assert_eq!(
+            serde_json::to_value(&saved.history).unwrap(),
+            json!(expected)
+        );
+        assert!(
+            saved
+                .past
+                .iter()
+                .any(|item| matches!(item, Past::Event(Event::Compacted { .. })))
+        );
+    }
+
+    #[tokio::test]
+    async fn slash_compact_with_nothing_to_sum_up_says_so() {
+        let server = MockServer::start().await;
+        let mut handle = session(&server).await;
+
+        let events = compact(&mut handle, None).await;
+
+        assert_eq!(
+            events,
+            [
+                Event::Error {
+                    message: "nothing to compact yet".into()
+                },
+                end(StopReason::EndTurn)
+            ]
+        );
+        assert!(requests(&server).await.is_empty());
     }
 
     /// A file read, its turn measured at `tokens` of a 1000-token limit,

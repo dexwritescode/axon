@@ -6,7 +6,7 @@ use std::pin::pin;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use async_openai::types::chat::{
     ChatCompletionMessageToolCall, ChatCompletionMessageToolCalls,
     ChatCompletionRequestAssistantMessageArgs, ChatCompletionRequestMessage,
@@ -19,6 +19,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::background::Background;
+use crate::compact::Summary;
 use crate::context::Context;
 use crate::mcp::Mcp;
 use crate::model::{Delta, ModelClient, RequestPause, ToolCall, ToolCalls};
@@ -101,8 +102,13 @@ impl Agent {
         answers: &mut mpsc::UnboundedReceiver<Answer>,
         last_call: &mut u64,
         cancel: &CancellationToken,
+        compacted: &mut Option<Summary>,
     ) -> Result<StopReason> {
         let system = ChatCompletionRequestSystemMessage::from(self.system.clone());
+        // Where this turn's messages start: its prompt, last for now.
+        let mut start = history.len().saturating_sub(1);
+        // Compacted at most once a turn, even if that fails.
+        let mut tried = false;
         // Pushed only once the next request goes, so a turn stopping first
         // doesn't leave it for the next prompt to follow.
         let mut nudge = false;
@@ -117,8 +123,34 @@ impl Agent {
             {
                 return Ok(StopReason::Cancelled);
             }
+            // The turn's first request went after compacting before the prompt.
+            if took.is_some() && !tried {
+                let limit = self.context.limit();
+                if let Some(attempt) = self
+                    .compact_turn_if_full(history, start, limit, events, cancel)
+                    .await?
+                {
+                    tried = true;
+                    if let Some(summary) = attempt {
+                        start = 2;
+                        *compacted = Some(summary);
+                    }
+                }
+                if cancel.is_cancelled() {
+                    return Ok(StopReason::Cancelled);
+                }
+            }
             if nudge {
                 history.push(ChatCompletionRequestUserMessage::from(EMPTY).into());
+            }
+            if let Some(limit) = self.context.limit()
+                && self.too_big(history, limit)
+            {
+                bail!(
+                    "the conversation (about {} tokens) is bigger than the model's context \
+                     ({limit}): load the model with more context, or start a new session",
+                    self.size(history)
+                );
             }
             let messages = std::iter::once(system.clone().into())
                 .chain(history.iter().cloned())
@@ -1177,6 +1209,7 @@ mod tests {
         let mut history = vec![ChatCompletionRequestMessage::User("go".into())];
         let (_approve, mut approvals) = mpsc::unbounded_channel();
         let mut last_call = 0;
+        let mut compacted = None;
         let mut seen = Vec::new();
         let stop = {
             let mut turn = pin!(agent.turn(
@@ -1184,7 +1217,8 @@ mod tests {
                 &events,
                 &mut approvals,
                 &mut last_call,
-                &cancel
+                &cancel,
+                &mut compacted,
             ));
             loop {
                 tokio::select! {

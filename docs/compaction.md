@@ -7,9 +7,10 @@ definitions); the summary kept the board serial from that message, and qwen answ
 about it afterwards. The TUI showed `context compacted · 7.2k → 1.8k tokens` on resume (before the
 estimate counted the tools).
 Tried in BUDDY by voice 2026-12-06 (qwen at its 8192-token limit): three files shown, then the next
-prompt compacted 7368 → about 1789 tokens and qwen still knew the first file. The next steps
-(Later iterations below, context strategies, `/compact` in the TUI) are tracked as issues.
-Keeping the last exchanges word for word (below) built 2026-12-09.
+prompt compacted 7368 → about 1789 tokens and qwen still knew the first file. Later steps are
+listed under Later iterations, below.
+Keeping the last exchanges word for word (below) built 2026-12-09; compaction during a turn,
+`/compact`, and refusing a conversation bigger than the model built 2026-12-10.
 
 ## Why
 
@@ -36,13 +37,12 @@ Simple first: one summary, between prompts, when the history gets near the limit
 
 ### When
 
-- Before each prompt, if the history is over **75 %** of the context limit. 75 % leaves room for
+- Before each prompt, if the history with the prompt is over **75 %** of the context limit. 75 % leaves room for
   the summary request itself (the history plus a short instruction) and its answer.
 - Only when the limit is known (`ContextLimit`). Otherwise nothing changes. axon asks the server
   for it when the session starts, again before each prompt (a model reloaded at another size), and
   right after a model request while it's still unknown (a model the server loads on demand).
-- Not during a turn. A turn that overflows still fails, as today; compacting between a turn's
-  requests is the next iteration.
+- Not during a turn in the first version; see During a turn, below.
 
 ### How
 
@@ -98,8 +98,7 @@ Simple first: one summary, between prompts, when the history gets near the limit
   request (Keeping the last exchanges, below). A single message too big for the request still
   fails it.
 - A model reloaded smaller than the history (64k to 8k with 20k of history): the summary request
-  doesn't fit either, so compaction fails before every prompt. Shortening tool output in the
-  summary request helps when tool output is most of it; otherwise it's tracked as an issue.
+  doesn't fit either. Now refused with a plain message; see Bigger than the model, below.
 - Ollama's usage may leave out a cached prefix, so its sizes may read low (not checked).
 - The summary request sends the history's tool calls with no tools offered. LM Studio and qwen
   accept that (checked live); a strict server could reject it.
@@ -136,13 +135,58 @@ recent tail; none has published a measure of how much it helps.
   ignores `kept` and resumes without the kept messages.
 - **Events:** none new. `Compacted.after` counts the kept exchanges.
 
+## During a turn
+
+A long tool loop fills the context too, so compaction also runs between a turn's requests.
+
+- **When:** before each model request after the turn's first, if the history is over **75 %**.
+- **What:** everything before the turn's prompt is summarized; the turn's own messages (the
+  prompt, its tool calls and results so far) stay word for word, so nothing the turn is working
+  with is hidden from it.
+- **Once a turn:** afterwards only the summary comes before the turn, so there is nothing left to
+  summarize, and the server's prefix cache isn't dropped at every request. A summary that fails
+  isn't tried again in that turn either.
+- **Saved:** as a compaction before the prompt that keeps no exchange, so a resumed session gets
+  the same history.
+- **Limit:** a turn that alone fills the context can't be helped this way; it is refused before
+  the request that wouldn't fit (below).
+
+## Bigger than the model
+
+Before each model request, if the history is measured over the context limit (a model reloaded
+smaller, or a turn that filled it), axon sends nothing and the turn ends with: `the conversation
+(about N tokens) is bigger than the model's context (L): load the model with more context, or
+start a new session`. The prompt isn't kept, as with any failed turn, so it can be sent again
+after reloading the model. No compaction is tried then: its request wouldn't fit either.
+
+Only a size the server measured counts. One that is all estimated (a resumed session, or right
+after a compaction) reads high, so it isn't refused; the server's own error shows instead.
+
+## `/compact`
+
+`/compact [focus]` compacts now, whatever the size: in the TUI, and over ACP, where axon lists it
+as a slash command (`available_commands_update`).
+
+- It keeps the last exchanges as an automatic compaction does, and adds the focus to the
+  instruction: `Pay particular attention to: <focus>`.
+- It runs like a turn: `Compacted` (or an error), `ContextUsed`, then `TurnEnded`. During a turn
+  it's refused, like a second prompt. Cancelling it (Esc, `session/cancel`) keeps the history as
+  it was and ends with `Cancelled`.
+- In the TUI, `/compact` typed during a turn stays in the input rather than joining the queued
+  prompts; send it once the turn ends.
+- With no exchange to sum up yet it says `nothing to compact yet`.
+- Saved as a `compacted` entry and its event, outside any turn.
+- Over ACP, a compaction asked for says what it did (`Context compacted: about N → M tokens.`);
+  automatic ones still say nothing there.
+- Protocol: `Command::Compact { focus }`; frontends use `Command::from_input` to read what the
+  user typed.
+
 ## Later iterations
 
-1. Compact during a turn, between requests: a long tool loop fills the context too. The turn's own
-   messages need keeping verbatim (or their tool output shortened) for it to go on.
+1. ~~Compact during a turn, between requests~~: built, see above.
 2. ~~Keep the last exchange or two verbatim after the summary~~: built, see above.
 3. ~~Shorten old tool output before summarizing~~: decided against, except in the summary request.
-4. `/compact` in the TUI. (The context in use now shows in its status line.)
+4. ~~`/compact` in the TUI~~: built, see above, over ACP too.
 5. The "Context strategies" trait: choose and tune per use.
 
 ## Decisions to confirm

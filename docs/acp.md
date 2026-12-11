@@ -17,6 +17,7 @@ Zed starts `axon` itself, so install it on your PATH first with `cargo install -
 - Approval through `session/request_permission` for file changes (with a diff), commands and MCP tools
 - The model's questions (`ask_user`) through `elicitation/create`, for clients that show forms
 - Background commands, reported when they end ([below](#background-commands))
+- The `/compact [focus]` slash command, listed with `available_commands_update` when a session starts; see [Session compaction](compaction.md#compact)
 
 A session runs one prompt at a time. A prompt sent while another runs is an error.
 
