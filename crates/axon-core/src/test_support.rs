@@ -300,7 +300,11 @@ pub(crate) async fn prompt_answering(
 ) -> Vec<Event> {
     prompt_replying(handle, text, |event| match (event, approve) {
         (Event::ApprovalRequested { id, .. }, Some(approve)) => {
-            vec![Command::Approval { id: *id, approve }]
+            vec![Command::Approval {
+                id: *id,
+                approve,
+                reason: None,
+            }]
         }
         _ => vec![],
     })

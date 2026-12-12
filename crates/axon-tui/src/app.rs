@@ -43,6 +43,9 @@ pub(crate) struct App {
     /// The id of a tool call waiting for y or n; its change is already in
     /// the history and the y/n prompt replaces the input.
     pub(crate) approval: Option<u64>,
+    /// `n` was pressed on the change of tool call `id`: the input now takes
+    /// the reason for the rejection.
+    pub(crate) reason: Option<Reason>,
     /// A question waiting for an answer; the question is already in the
     /// history and the input takes the answer.
     pub(crate) question: Option<Question>,
@@ -60,6 +63,14 @@ pub(crate) struct App {
 pub(crate) struct Question {
     pub(crate) id: u64,
     /// What was in the input when the question came; it comes back after.
+    draft: Prompt,
+}
+
+/// A rejected change waiting for the reason the user wants to tell the model.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Reason {
+    pub(crate) id: u64,
+    /// What was in the input when `n` was pressed; it comes back after.
     draft: Prompt,
 }
 
@@ -132,6 +143,8 @@ pub(crate) enum Activity {
     },
     Running(String),
     Approving,
+    /// A rejected change waits for the reason to tell the model.
+    Reasoning,
     /// A question waits for the user's answer.
     Answering,
     /// Waiting between model requests until the turn's `elapsed` reaches
@@ -158,9 +171,12 @@ impl Turn {
 #[derive(Debug, PartialEq)]
 pub(crate) enum Action {
     Submit(Prompt),
+    /// The answer to a change the model wants to make: `approve` says whether
+    /// it runs, and `reason` why it was rejected, for the model.
     Answer {
         id: u64,
         approve: bool,
+        reason: Option<String>,
     },
     /// The user's answer to a question; `None` when they sent nothing.
     Reply {
@@ -212,6 +228,9 @@ impl App {
         if self.approval.is_some() {
             return self.on_approval_key(key);
         }
+        if self.reason.is_some() {
+            return self.on_reason_key(key);
+        }
         if self.question.is_some() {
             return self.on_question_key(key);
         }
@@ -258,26 +277,100 @@ impl App {
         }
     }
 
-    /// While a change waits, only y, n and cancel do anything.
+    /// While a change waits, only y, n and the cancel keys do anything; other
+    /// keys are ignored.
     fn on_approval_key(&mut self, key: KeyEvent) -> Option<Action> {
-        let approve = match (key.code, key.modifiers) {
-            (KeyCode::Char('y' | 'Y'), KeyModifiers::NONE | KeyModifiers::SHIFT) => true,
-            (KeyCode::Char('n' | 'N'), KeyModifiers::NONE | KeyModifiers::SHIFT) => false,
+        match (key.code, key.modifiers) {
+            (KeyCode::Char('y' | 'Y'), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                let id = self.approval.take()?;
+                let activity = match self.calls.get(&id) {
+                    Some(name) => Activity::Running(name.clone()),
+                    None => Activity::Thinking,
+                };
+                self.set_activity(activity);
+                Some(Action::Answer {
+                    id,
+                    approve: true,
+                    reason: None,
+                })
+            }
+            (KeyCode::Char('n' | 'N'), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                // The reason is typed in the input: it takes over, and the
+                // change is no longer waiting for y or n.
+                self.ask_reason();
+                None
+            }
             (KeyCode::Char('c' | 's'), KeyModifiers::CONTROL)
             | (KeyCode::Enter, KeyModifiers::CONTROL)
             | (KeyCode::Esc, _) => {
                 self.approval = None;
-                return self.cancel();
+                self.cancel()
             }
-            _ => return None,
+            _ => None,
+        }
+    }
+
+    /// While a rejection waits for its reason, the input takes it: Enter with
+    /// text rejects saying why, and the turn goes on so the model can put it
+    /// right; Enter on an empty line rejects and ends the turn, as before. The
+    /// keys that stop a turn cancel it, as during an approval. Up and Down move
+    /// in the reason only.
+    fn on_reason_key(&mut self, key: KeyEvent) -> Option<Action> {
+        match (key.code, key.modifiers) {
+            (KeyCode::Char('c' | 's'), KeyModifiers::CONTROL)
+            | (KeyCode::Enter, KeyModifiers::CONTROL)
+            | (KeyCode::Esc, _) => {
+                self.end_reason();
+                self.cancel()
+            }
+            (KeyCode::Enter, KeyModifiers::SHIFT) | (KeyCode::Char('j'), KeyModifiers::CONTROL) => {
+                self.input.insert('\n');
+                None
+            }
+            (KeyCode::Enter, _) => {
+                let reason = self.input.trimmed().expanded();
+                let id = self.end_reason()?;
+                // The tool never runs either way, so the turn is thinking again.
+                self.set_activity(Activity::Thinking);
+                Some(Action::Answer {
+                    id,
+                    approve: false,
+                    reason: Some(reason).filter(|reason| !reason.is_empty()),
+                })
+            }
+            (KeyCode::Up, _) => {
+                self.input.up(self.view.input_width);
+                None
+            }
+            (KeyCode::Down, _) => {
+                self.input.down(self.view.input_width);
+                None
+            }
+            _ => {
+                self.edit(key);
+                None
+            }
+        }
+    }
+
+    /// Take the input over for the reason of the change waiting; whatever was
+    /// in it comes back afterwards.
+    fn ask_reason(&mut self) {
+        let Some(id) = self.approval.take() else {
+            return;
         };
-        let id = self.approval.take()?;
-        let activity = match self.calls.get(&id) {
-            Some(name) if approve => Activity::Running(name.clone()),
-            _ => Activity::Thinking,
-        };
-        self.set_activity(activity);
-        Some(Action::Answer { id, approve })
+        self.end_reason();
+        self.set_activity(Activity::Reasoning);
+        let draft = mem::take(&mut self.input);
+        self.reason = Some(Reason { id, draft });
+    }
+
+    /// Stop asking for a reason and put the draft back in the input; the
+    /// rejected call's id, if one was waiting.
+    fn end_reason(&mut self) -> Option<u64> {
+        let reason = self.reason.take()?;
+        self.input = reason.draft;
+        Some(reason.id)
     }
 
     /// While a question waits, the input takes the answer: Enter sends it
@@ -509,6 +602,7 @@ impl App {
             Event::ToolCallFinished { id, result } => {
                 self.set_activity(Activity::Thinking);
                 self.approval = None;
+                self.end_reason();
                 self.end_question();
                 let name = self.calls.remove(&id).unwrap_or_default();
                 vec![Committed::ToolResult { name, result }]
@@ -556,6 +650,7 @@ impl App {
                     });
                 }
                 self.approval = None;
+                self.end_reason();
                 self.end_question();
                 self.calls.clear();
                 let mut committed = self.take_reply();
@@ -1138,7 +1233,8 @@ mod tests {
             app.on_key(key(KeyCode::Char('y'))),
             Some(Action::Answer {
                 id: 7,
-                approve: true
+                approve: true,
+                reason: None
             })
         );
         assert!(app.approval.is_none());
@@ -1153,16 +1249,25 @@ mod tests {
     }
 
     #[test]
-    fn n_rejects_and_the_rejection_follows_the_change() {
+    fn n_opens_the_reason_and_an_empty_line_rejects_the_call() {
         let mut app = asked_app();
 
+        // `n` takes the input over for the reason: nothing is sent yet.
+        assert_eq!(app.on_key(key(KeyCode::Char('n'))), None);
+        assert!(app.approval.is_none());
+        assert!(app.reason.is_some());
+        assert_eq!(*activity(&app), Activity::Reasoning);
+
+        // An empty line rejects, as before.
         assert_eq!(
-            app.on_key(key(KeyCode::Char('n'))),
+            app.on_key(key(KeyCode::Enter)),
             Some(Action::Answer {
                 id: 7,
-                approve: false
+                approve: false,
+                reason: None
             })
         );
+        assert!(app.reason.is_none());
         assert_eq!(*activity(&app), Activity::Thinking);
         assert_eq!(
             app.on_event(finished(ToolResult::Rejected)),
@@ -1171,6 +1276,58 @@ mod tests {
                 result: ToolResult::Rejected
             }]
         );
+    }
+
+    #[test]
+    fn typing_a_reason_and_pressing_enter_rejects_saying_why() {
+        let mut app = asked_app();
+        app.on_key(key(KeyCode::Char('n')));
+        for c in "use the shorter name".chars() {
+            app.on_key(key(KeyCode::Char(c)));
+        }
+
+        assert_eq!(
+            app.on_key(key(KeyCode::Enter)),
+            Some(Action::Answer {
+                id: 7,
+                approve: false,
+                reason: Some("use the shorter name".into())
+            })
+        );
+        assert!(app.reason.is_none());
+        // The tool never ran, so the turn is thinking again.
+        assert_eq!(*activity(&app), Activity::Thinking);
+    }
+
+    #[test]
+    fn the_draft_comes_back_when_the_reason_is_given_or_cancelled() {
+        for cancel in [false, true] {
+            let mut app = busy_app();
+            // The draft was in the input before the change was asked for.
+            for c in "a prompt in the making".chars() {
+                app.on_key(key(KeyCode::Char(c)));
+            }
+            app.on_event(Event::ToolCallStarted {
+                id: 7,
+                name: "write_file".into(),
+                args: "{}".into(),
+            });
+            app.on_event(Event::ApprovalRequested {
+                id: 7,
+                change: change(),
+            });
+
+            app.on_key(key(KeyCode::Char('n')));
+            assert_eq!(app.input.text(), "");
+            if cancel {
+                assert_eq!(app.on_key(key(KeyCode::Esc)), Some(Action::Cancel));
+            } else {
+                app.on_key(key(KeyCode::Char('x')));
+                app.on_key(key(KeyCode::Enter));
+            }
+            assert_eq!(app.input.text(), "a prompt in the making");
+            assert!(app.reason.is_none());
+        }
     }
 
     #[test]

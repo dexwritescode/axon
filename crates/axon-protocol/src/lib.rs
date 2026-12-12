@@ -16,7 +16,13 @@ pub enum Command {
     /// Does nothing while idle.
     Cancel,
     /// Answer the `ApprovalRequested` event for the tool call with this `id`.
-    Approval { id: u64, approve: bool },
+    /// `reason` says why the call was rejected, for the model; it is used only
+    /// with `approve: false`, and ignored with `approve: true`.
+    Approval {
+        id: u64,
+        approve: bool,
+        reason: Option<String>,
+    },
     /// Answer the `QuestionAsked` event for the tool call with this `id`;
     /// `None` when the user gave no answer or the frontend can't ask.
     Answer { id: u64, answer: Option<String> },

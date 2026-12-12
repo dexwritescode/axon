@@ -301,7 +301,13 @@ impl Prompt<'_> {
                 Event::ApprovalRequested { id, change } => {
                     let approve = self.ask(id, change).await;
                     self.commands
-                        .send(Command::Approval { id, approve })
+                        .send(Command::Approval {
+                            id,
+                            approve,
+                            // ACP's permission options carry no text, so the
+                            // user says why with the next prompt.
+                            reason: None,
+                        })
                         .await
                         .map_err(|_| ended())?;
                 }
@@ -1150,10 +1156,15 @@ mod tests {
         test.core
             .send(Event::ApprovalRequested { id: 3, change })
             .await;
-        let Command::Approval { id, approve } = test.core.next().await else {
+        let Command::Approval {
+            id,
+            reason,
+            approve,
+        } = test.core.next().await
+        else {
             panic!("expected an approval");
         };
-        assert_eq!(id, 3);
+        assert_eq!((id, reason), (3, None));
         test.core
             .send(Event::TurnEnded {
                 stop: StopReason::EndTurn,

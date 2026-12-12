@@ -184,12 +184,21 @@ async fn step(
                 commands.send(Command::Cancel).await.ok()?;
                 Some(Vec::new())
             }
-            Some(Action::Answer { id, approve }) => {
+            Some(Action::Answer {
+                id,
+                approve,
+                reason,
+            }) => {
                 commands
-                    .send(Command::Approval { id, approve })
+                    .send(Command::Approval {
+                        id,
+                        approve,
+                        reason: reason.clone(),
+                    })
                     .await
                     .ok()?;
-                Some(Vec::new())
+                // The reason is what the user said; it shows as their line.
+                Some(reason.into_iter().map(Committed::User).collect())
             }
             Some(Action::Reply { id, answer }) => {
                 commands.send(Command::Answer { id, answer }).await.ok()?;

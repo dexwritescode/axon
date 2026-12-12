@@ -356,6 +356,7 @@ fn activity(turn: &Turn) -> Line<'static> {
         }
         Activity::Running(tool) => format!("Running {tool}… {took} · Esc to cancel"),
         Activity::Approving => format!("Waiting for approval… {took}"),
+        Activity::Reasoning => format!("Why was it rejected? {took} · Enter sends · Esc cancels"),
         Activity::Answering => {
             format!("Waiting for your answer… {took} · Enter sends · Esc cancels")
         }

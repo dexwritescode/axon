@@ -327,8 +327,20 @@ async fn turn(
             }
             command = commands.recv(), if frontend_open => match command {
                 Some(Command::Cancel) => cancel.cancel(),
-                Some(Command::Approval { id, approve }) => {
-                    let _ = answer.send(Answer { id, reply: UserReply::Approve(approve) });
+                Some(Command::Approval {
+                    id,
+                    approve,
+                    reason,
+                }) => {
+                    // A reason the user meant is never blank: a line of spaces
+                    // rejects as an empty one does.
+                    let reason = reason.filter(|reason| !reason.trim().is_empty());
+                    let reply = if approve {
+                        UserReply::Approve
+                    } else {
+                        UserReply::Reject(reason)
+                    };
+                    let _ = answer.send(Answer { id, reply });
                 }
                 Some(Command::Answer { id, answer: text }) => {
                     let _ = answer.send(Answer { id, reply: UserReply::Text(text) });

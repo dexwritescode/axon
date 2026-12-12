@@ -15,7 +15,8 @@ Run `cargo run --bin axon` from the repo's root folder to start the terminal UI.
 | Home/End, Ctrl+A/E | Start or end of the line |
 | PageUp/PageDown, mouse wheel | Scroll the history |
 | Ctrl+End | Jump to the bottom of the history |
-| Y / N | Approve or reject a change. While a change waits, other keys only cancel, and typing is ignored |
+| Y | Accept a change: it runs. While a change waits, other keys only cancel, and typing is ignored |
+| N | Reject a change, saying why: type the reason and press Enter, the model hears it and the turn goes on. Enter on an empty line rejects and ends the turn |
 | Enter while asked | Send the answer to the model's question; an empty answer is no answer. Ctrl+Enter and Ctrl+S cancel the turn, as during an approval |
 | Esc, Ctrl+C | Cancel the turn |
 | Ctrl+C when idle | Quit |
@@ -30,6 +31,10 @@ Run `cargo run --bin axon` from the repo's root folder to start the terminal UI.
 ## Questions
 
 The model can ask you something mid-turn (its `ask_user` tool). The question shows in the history as `?` and the input takes the answer: type it and press Enter. Whatever you had typed before is put aside and comes back after. Enter on an empty input tells the model you didn't answer; Esc cancels the turn as usual.
+
+## Rejections with a reason
+
+Rejecting a change with N shows the rejected tool as `✗` and puts the reason in the history as your own line, then the turn goes on: the model hears why and can put it right in the same turn. The reason reaches the model as a tool result, which a resumed session doesn't replay, so after resuming the line isn't shown; the model still has it.
 
 ## Queued prompts
 

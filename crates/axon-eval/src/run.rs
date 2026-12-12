@@ -177,7 +177,11 @@ async fn drive(mut session: SessionHandle, prompt: &str, limit: Duration) -> Tur
         let Some(event) = event else { break };
         match event {
             Event::ApprovalRequested { id, .. } => {
-                let approve = Command::Approval { id, approve: true };
+                let approve = Command::Approval {
+                    id,
+                    approve: true,
+                    reason: None,
+                };
                 let _ = session.commands.send(approve).await;
             }
             // Nobody is there to answer: the model gets "The user didn't answer."
