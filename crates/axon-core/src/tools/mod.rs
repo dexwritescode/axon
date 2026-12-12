@@ -25,7 +25,7 @@ pub(crate) fn schemas() -> Vec<ChatCompletionTools> {
     vec![
         schema(
             "read_file",
-            "Read a text file. Returns up to 2000 lines; use offset to read further. Lines over 2000 characters are cut. Files over 1 MB are an error.",
+            "Read a text file. Returns up to 2000 lines; use offset to read further. Lines over 2000 characters are cut. A file over 1 MB is not shown, but read_file still records it as read, so edit_file works on it.",
             json!({
                 "type": "object",
                 "properties": {
