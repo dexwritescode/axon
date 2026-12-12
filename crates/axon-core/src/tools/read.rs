@@ -5,7 +5,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use super::{Seen, cut_chars, optional_usize, read_text, required_str};
+use super::{MAX_FILE_BYTES, Seen, cut_chars, optional_usize, read_text, required_str};
 use crate::jail;
 
 const MAX_LINES: usize = 2000;
@@ -20,6 +20,13 @@ pub(super) fn run(cwd: &Path, args: &Value) -> Result<(String, Seen), String> {
         .clamp(1, MAX_LINES);
 
     let file = jail::resolve(cwd, path)?;
+    let (len, over) = super::over_cap(&file, path)?;
+    if over {
+        return Err(format!(
+            "{path}: {len} bytes is over the {MAX_FILE_BYTES} byte cap; \
+             take part of it with run_command, using head, tail, sed or grep"
+        ));
+    }
     let text = read_text(&file, path)?;
 
     let lines: Vec<&str> = text.lines().collect();
@@ -177,6 +184,26 @@ mod tests {
                 "{long}… [line cut at 2000 chars; {} bytes in all]\nnext\n",
                 long.len() + 4
             ))
+        );
+    }
+
+    #[test]
+    fn files_over_the_cap_are_an_error() {
+        let dir = dir_with("big.bin", &vec![b'x'; MAX_FILE_BYTES as usize + 1]);
+
+        assert_eq!(
+            read(&dir, json!({"path": "big.bin"})),
+            Err(format!(
+                "big.bin: {} bytes is over the {MAX_FILE_BYTES} byte cap; \
+                 take part of it with run_command, using head, tail, sed or grep",
+                MAX_FILE_BYTES + 1
+            ))
+        );
+        // Not even with a range: the file is never read to find out.
+        assert!(
+            read(&dir, json!({"path": "big.bin", "offset": 5, "limit": 1}))
+                .unwrap_err()
+                .contains("over the 1048576 byte cap")
         );
     }
 

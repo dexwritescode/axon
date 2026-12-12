@@ -25,7 +25,7 @@ pub(crate) fn schemas() -> Vec<ChatCompletionTools> {
     vec![
         schema(
             "read_file",
-            "Read a text file. Returns up to 2000 lines; use offset to read further. Lines over 2000 characters are cut.",
+            "Read a text file. Returns up to 2000 lines; use offset to read further. Lines over 2000 characters are cut. Files over 1 MB are an error.",
             json!({
                 "type": "object",
                 "properties": {
@@ -332,6 +332,17 @@ fn hash(text: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     text.hash(&mut hasher);
     hasher.finish()
+}
+
+/// Files larger than this are not read by `read_file` or searched by `grep`.
+pub(super) const MAX_FILE_BYTES: u64 = 1024 * 1024;
+
+/// A file's size in bytes, and `true` when it is over `MAX_FILE_BYTES`.
+pub(super) fn over_cap(target: &Path, path: &str) -> Result<(u64, bool), String> {
+    match fs::metadata(target) {
+        Ok(meta) => Ok((meta.len(), meta.len() > MAX_FILE_BYTES)),
+        Err(e) => Err(format!("{path}: {e}")),
+    }
 }
 
 /// The text of the file at `target`; `path` is how errors name it.
