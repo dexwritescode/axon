@@ -40,7 +40,10 @@ pub(crate) struct Answer {
 }
 
 pub(crate) enum UserReply {
-    Approve(bool),
+    /// The change may run.
+    Approve,
+    /// The user said no; `reason` is why, for the model.
+    Reject(Option<String>),
     /// `None`: no answer.
     Text(Option<String>),
 }
@@ -210,7 +213,11 @@ impl Agent {
             if reply.calls.is_empty() {
                 return Ok(StopReason::EndTurn);
             }
+            // A rejection without a reason ends the turn, so the user can say
+            // what they want instead; one with a reason goes on, the model
+            // being told why. Either way the rest of the calls are skipped.
             let mut rejected = false;
+            let mut go_on = false;
             for call in reply.calls {
                 let output = if cancel.is_cancelled() {
                     CANCELLED.to_string()
@@ -224,7 +231,9 @@ impl Agent {
                         cancel,
                     };
                     let outcome = self.run_tool(&call, events, asking).await?;
-                    rejected = outcome.result == ToolResult::Rejected;
+                    let was = outcome.result == ToolResult::Rejected;
+                    rejected |= was;
+                    go_on |= was && outcome.reason.is_some();
                     outcome.for_model
                 };
                 history.push(
@@ -238,7 +247,7 @@ impl Agent {
             if cancel.is_cancelled() {
                 return Ok(StopReason::Cancelled);
             }
-            if rejected {
+            if rejected && !go_on {
                 return Ok(StopReason::EndTurn);
             }
         }
@@ -374,7 +383,7 @@ impl Agent {
                     match checked {
                         Err(error) => Outcome::failed(error),
                         Ok(()) => match asking.ask(write.change(), events).await? {
-                            Some(true) => {
+                            Some(UserReply::Approve) => {
                                 let seen = write.seen_after();
                                 match tokio::task::spawn_blocking(move || write.apply()).await? {
                                     Ok(output) => {
@@ -390,19 +399,21 @@ impl Agent {
                 }
                 Ok(Action::Run(run)) if run.background() => {
                     match asking.ask(run.change(), events).await? {
-                        Some(true) => match self.background.start(&run, &self.cwd, id) {
-                            Ok(number) => Outcome::output(format!(
-                                "Started in the background as command {number}. See its output \
+                        Some(UserReply::Approve) => {
+                            match self.background.start(&run, &self.cwd, id) {
+                                Ok(number) => Outcome::output(format!(
+                                    "Started in the background as command {number}. See its output \
                                  with command_output; you'll be told when it ends, unless you \
                                  stop it with stop_command."
-                            )),
-                            Err(error) => Outcome::failed(error),
-                        },
+                                )),
+                                Err(error) => Outcome::failed(error),
+                            }
+                        }
                         answer => Outcome::not_approved(answer),
                     }
                 }
                 Ok(Action::Run(run)) => match asking.ask(run.change(), events).await? {
-                    Some(true) => match run.execute(&self.cwd, asking.cancel).await {
+                    Some(UserReply::Approve) => match run.execute(&self.cwd, asking.cancel).await {
                         Ok((printed, exit)) => Outcome::command(printed, exit),
                         Err(error) => Outcome::failed(error),
                     },
@@ -450,7 +461,7 @@ impl Agent {
                 args: call.args.clone(),
             };
             let answer = asking.ask(change, events).await?;
-            if answer != Some(true) {
+            if !matches!(answer, Some(UserReply::Approve)) {
                 return Ok(Outcome::not_approved(answer));
             }
         }
@@ -469,6 +480,9 @@ impl Agent {
 struct Outcome {
     result: ToolResult,
     for_model: String,
+    /// Why the user rejected the call, when they gave a reason and the turn
+    /// goes on for it; `None` otherwise.
+    reason: Option<String>,
 }
 
 impl Outcome {
@@ -476,6 +490,7 @@ impl Outcome {
         Self {
             for_model: output.clone(),
             result: ToolResult::Output(output),
+            reason: None,
         }
     }
 
@@ -483,6 +498,7 @@ impl Outcome {
         Self {
             for_model: format!("error: {error}"),
             result: ToolResult::Failed(error),
+            reason: None,
         }
     }
 
@@ -491,19 +507,42 @@ impl Outcome {
         Self {
             result: ToolResult::Failed(CANCELLED.into()),
             for_model: CANCELLED.into(),
+            reason: None,
         }
     }
 
-    /// The user said no (`Some(false)`) or cancelled while asked (`None`).
-    fn not_approved(answer: Option<bool>) -> Self {
+    /// The user said no without a reason, or the turn was cancelled while
+    /// asked: the turn ends for it.
+    fn not_approved(reply: Option<UserReply>) -> Self {
+        match reply {
+            None => Self {
+                result: ToolResult::Rejected,
+                for_model: CANCELLED.into(),
+                reason: None,
+            },
+            Some(UserReply::Reject(None)) => Self::rejected(),
+            Some(UserReply::Reject(Some(reason))) => Self::rejected_with(&reason),
+            // Approved, or answered some other way: the change didn't run.
+            Some(_) => Self::rejected(),
+        }
+    }
+
+    /// The user said no without a reason: the turn ends for it.
+    fn rejected() -> Self {
         Self {
             result: ToolResult::Rejected,
-            for_model: if answer.is_some() {
-                REJECTED
-            } else {
-                CANCELLED
-            }
-            .into(),
+            for_model: REJECTED.into(),
+            reason: None,
+        }
+    }
+
+    /// The user said no, telling why: the tool didn't run, and the model hears
+    /// the reason so it can put it right in the turn that goes on.
+    fn rejected_with(reason: &str) -> Self {
+        Self {
+            result: ToolResult::Rejected,
+            for_model: format!("{REJECTED}: {reason}"),
+            reason: Some(reason.to_string()),
         }
     }
 
@@ -530,6 +569,7 @@ impl Outcome {
                 tail,
                 exit,
             },
+            reason: None,
         }
     }
 }
@@ -544,15 +584,16 @@ struct Asking<'a> {
 impl Asking<'_> {
     /// Show `change` and wait for the user: their answer, or `None` if the
     /// turn is cancelled first. Answers to other calls are ignored.
-    async fn ask(&mut self, change: Change, events: &mpsc::Sender<Event>) -> Result<Option<bool>> {
+    async fn ask(
+        &mut self,
+        change: Change,
+        events: &mpsc::Sender<Event>,
+    ) -> Result<Option<UserReply>> {
         let event = Event::ApprovalRequested {
             id: self.id,
             change,
         };
-        Ok(self.wait(event, events).await?.map(|reply| match reply {
-            UserReply::Approve(yes) => yes,
-            UserReply::Text(_) => false,
-        }))
+        self.wait(event, events).await
     }
 
     /// Ask the user `question` and wait: their answer (`None` inside when
@@ -568,7 +609,7 @@ impl Asking<'_> {
         };
         Ok(self.wait(event, events).await?.map(|reply| match reply {
             UserReply::Text(text) => text.filter(|text| !text.trim().is_empty()),
-            UserReply::Approve(_) => None,
+            UserReply::Approve | UserReply::Reject(_) => None,
         }))
     }
 
@@ -1386,6 +1427,43 @@ mod tests {
         assert_eq!(sent[4]["content"], "use bread instead");
     }
 
+    #[tokio::test]
+    async fn a_reason_says_why_the_model_hears_it_and_the_turn_goes_on() {
+        let (server, dir, mut handle) = session_with_notes(25).await;
+        let args = r#"{"path":"notes.txt","old_string":"milk","new_string":"eggs"}"#;
+        respond(
+            &server,
+            tool_calls(&[("c1", "edit_file", args), ("c2", "list_dir", "{}")]),
+        )
+        .await;
+        respond(&server, reply(&["Fixed."])).await;
+
+        let events = prompt_replying(&mut handle, "edit", |event| match event {
+            Event::ApprovalRequested { id, .. } => vec![Command::Approval {
+                id: *id,
+                approve: false,
+                reason: Some("use the shorter name".into()),
+            }],
+            _ => vec![],
+        })
+        .await;
+
+        // The turn went on: the second reply ends it.
+        assert_eq!(events.last(), Some(&end(StopReason::EndTurn)));
+        assert_eq!(
+            fs::read_to_string(dir.path().join("notes.txt")).unwrap(),
+            "remember the milk\n"
+        );
+        // The model was asked twice, and the second time it hears why.
+        let sent = &sent_messages(&server).await;
+        assert_eq!(sent.len(), 2);
+        assert_eq!(
+            sent[1][2]["content"],
+            format!("{REJECTED}: use the shorter name")
+        );
+        assert_eq!(sent[1][3]["content"], SKIPPED);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn approved_command_runs_and_the_model_gets_output_and_exit_code() {
@@ -1633,7 +1711,11 @@ mod tests {
             loop {
                 let event = handle.events.recv().await.unwrap();
                 if let Event::ApprovalRequested { id, .. } = event {
-                    let approve = Command::Approval { id, approve: true };
+                    let approve = Command::Approval {
+                        id,
+                        approve: true,
+                        reason: None,
+                    };
                     handle.commands.send(approve).await.unwrap();
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     handle.commands.send(Command::Cancel).await.unwrap();
@@ -1746,6 +1828,7 @@ mod tests {
             .send(Command::Approval {
                 id: 99,
                 approve: true,
+                reason: None,
             })
             .await
             .unwrap();
