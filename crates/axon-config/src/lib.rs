@@ -599,7 +599,7 @@ mod tests {
 
         let message = err.unwrap_err().to_string();
         assert!(
-            message.contains("AXON_REASONING_EFFORT") && message.contains("none, low"),
+            message.contains("AXON_REASONING_EFFORT") && message.contains("high, xhigh, max"),
             "{message}"
         );
     }

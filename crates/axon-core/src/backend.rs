@@ -43,9 +43,12 @@ impl FromStr for Backend {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReasoningEffort {
     None,
+    Minimal,
     Low,
     Medium,
     High,
+    Xhigh,
+    Max,
 }
 
 /// A reasoning effort that isn't one of `ReasoningEffort::NAMES`.
@@ -55,7 +58,7 @@ pub struct UnknownReasoningEffort(String);
 
 impl ReasoningEffort {
     /// The names `from_str` accepts.
-    pub const NAMES: [&str; 4] = ["none", "low", "medium", "high"];
+    pub const NAMES: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 }
 
 impl FromStr for ReasoningEffort {
@@ -64,9 +67,12 @@ impl FromStr for ReasoningEffort {
     fn from_str(name: &str) -> Result<Self, Self::Err> {
         match name {
             "none" => Ok(Self::None),
+            "minimal" => Ok(Self::Minimal),
             "low" => Ok(Self::Low),
             "medium" => Ok(Self::Medium),
             "high" => Ok(Self::High),
+            "xhigh" => Ok(Self::Xhigh),
+            "max" => Ok(Self::Max),
             other => Err(UnknownReasoningEffort(other.into())),
         }
     }
@@ -101,7 +107,7 @@ mod tests {
         let err = "off".parse::<ReasoningEffort>().unwrap_err().to_string();
         assert_eq!(
             err,
-            r#"unknown reasoning effort "off"; expected one of none, low, medium, high"#
+            r#"unknown reasoning effort "off"; expected one of none, minimal, low, medium, high, xhigh, max"#
         );
     }
 }

@@ -197,9 +197,12 @@ impl ModelClient {
         if let Some(effort) = self.reasoning_effort {
             request.reasoning_effort(match effort {
                 ReasoningEffort::None => Effort::None,
+                ReasoningEffort::Minimal => Effort::Minimal,
                 ReasoningEffort::Low => Effort::Low,
                 ReasoningEffort::Medium => Effort::Medium,
                 ReasoningEffort::High => Effort::High,
+                ReasoningEffort::Xhigh => Effort::Xhigh,
+                ReasoningEffort::Max => Effort::Max,
             });
         }
         let request = request.build()?;
@@ -456,6 +459,12 @@ mod tests {
         });
         respond(&server, reply(&["ok"])).await;
         collect(&client).await.unwrap();
+        let client = ModelClient::new(&ModelConfig {
+            reasoning_effort: Some(ReasoningEffort::Xhigh),
+            ..config(api_url(&server))
+        });
+        respond(&server, reply(&["ok"])).await;
+        collect(&client).await.unwrap();
 
         let sent = server.received_requests().await.unwrap();
         let effort = |n: usize| {
@@ -463,6 +472,7 @@ mod tests {
         };
         assert_eq!(effort(0), serde_json::Value::Null);
         assert_eq!(effort(1), "none");
+        assert_eq!(effort(2), "xhigh");
     }
 
     #[tokio::test]
