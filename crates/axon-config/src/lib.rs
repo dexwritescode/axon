@@ -248,7 +248,7 @@ fn model(lookup: impl Fn(&str) -> Option<String>) -> Result<ModelConfig, ConfigE
     let backend: Backend = var("AXON_BACKEND", "lmstudio")
         .parse()
         .map_err(|e| invalid("AXON_BACKEND", format!("{e}")))?;
-    let max_tokens = var("AXON_MAX_TOKENS", "16384");
+    let max_tokens = var("AXON_MAX_TOKENS", "32768");
     let max_tokens = max_tokens.parse().map_err(|_| {
         invalid(
             "AXON_MAX_TOKENS",
@@ -542,7 +542,7 @@ mod tests {
         assert_eq!(config.api_key, "lm-studio");
         assert_eq!(config.model, "qwen/qwen3.6-35b-a3b");
         assert_eq!(config.request_pause, RequestPause::Fixed(Duration::ZERO));
-        assert_eq!(config.max_tokens, 16384);
+        assert_eq!(config.max_tokens, 32768);
         assert_eq!(config.reasoning_effort, None);
         assert_eq!(config.request_timeout, Some(Duration::from_secs(300)));
         assert_eq!(config.compact_keep_exchanges, 1);
@@ -968,7 +968,7 @@ allow = ["measure"]
         let config = Config::read(empty, Some(PathBuf::from("/home/u"))).unwrap();
 
         assert_eq!(config.model.model, "qwen/qwen3.6-35b-a3b");
-        assert_eq!(config.model.max_tokens, 16384);
+        assert_eq!(config.model.max_tokens, 32768);
         assert_eq!(config.model.reasoning_effort, None);
         assert_eq!(config.sessions, PathBuf::from("/home/u/.axon/sessions"));
         assert_eq!(config.paste_token_chars, None);
