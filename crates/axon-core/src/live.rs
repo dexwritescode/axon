@@ -29,6 +29,7 @@ fn live_config() -> model::ModelConfig {
         request_pause: RequestPause::Fixed(Duration::ZERO),
         max_tokens: 4096,
         reasoning_effort: None,
+        reasoning_history: Default::default(),
         request_timeout: None,
         compact_keep_exchanges: 1,
         max_turn_requests: 50,

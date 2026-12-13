@@ -21,11 +21,20 @@ To set the context size in LM Studio, load the model with `lms load qwen/qwen3.6
 | --- | --- | --- |
 | `AXON_MAX_TOKENS` | `32768` | Most tokens per reply, reasoning included. A reply cut off here ends the turn |
 | `AXON_REASONING_EFFORT` | unset | `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`, sent with each request. Which ones a model takes varies: LM Studio turns one the model lacks into its default, OpenRouter picks the nearest one it has, and some models refuse `none` |
+| `AXON_REASONING_HISTORY` | `turn` | Which of the model's reasoning goes back to it with later requests: `turn` for every reply's since the current prompt, `all` for every reply's in the session. See [Reasoning sent back](#reasoning-sent-back) |
 | `AXON_REQUEST_TIMEOUT_SECS` | `300` | Longest one model request may take, from sending it to the reply's end; `0` for no limit. A reply past it is dropped and the turn ends with an error, keeping what the turn did so far; a compaction summary past it is not used, and the history is kept |
 | `AXON_COMPACT_KEEP_EXCHANGES` | `1` | Exchanges at the end of the history kept word for word when it's compacted, at most; `0` for none. See [Session compaction](compaction.md#keeping-the-last-exchanges) |
 | `AXON_MAX_TURN_REQUESTS` | `50` | Model requests one prompt may make before the turn stops; `0` is not allowed |
 
 `none` turns thinking off where the server supports it, as LM Studio does for Qwen. A server may reject a value it doesn't support.
+
+### Reasoning sent back
+
+A thinking model plans its tool calls in its reasoning, so Axon sends each reply's reasoning back with the requests that follow, as `reasoning_content` and as `reasoning` (servers read one or the other). It's saved with the session, so a resumed session sends it too.
+
+By default only the current turn's goes back: what the model thought since your last prompt. That's OpenAI's rule for gpt-oss, and DeepSeek, Kimi and GLM need it while they call tools. With `all`, earlier turns' goes back as well; Qwen 3.6 and later were trained to use it. Reasoning adds up fast, so `all` fills the context sooner.
+
+When a request wouldn't fit in the context with all of its reasoning, the oldest is left out first. Compaction only sums up what came before the turn, so this is what keeps a long turn going.
 
 ## Pausing between requests
 

@@ -10,6 +10,7 @@ mod jail;
 #[cfg(test)]
 mod live;
 mod mcp;
+mod message;
 mod model;
 mod prompt;
 mod session;
@@ -28,7 +29,10 @@ use model::ModelClient;
 use store::Store;
 use turn::Agent;
 
-pub use backend::{Backend, ReasoningEffort, UnknownBackend, UnknownReasoningEffort};
+pub use backend::{
+    Backend, ReasoningEffort, ReasoningHistory, UnknownBackend, UnknownReasoningEffort,
+    UnknownReasoningHistory,
+};
 pub use model::{ModelConfig, RequestPause};
 
 /// How long context discovery waits for the server before the session starts without it.
@@ -165,6 +169,7 @@ impl SessionFactory for CoreFactory {
                 background: Default::default(),
                 used: Default::default(),
                 keep_exchanges: self.config.compact_keep_exchanges,
+                reasoning_history: self.config.reasoning_history,
                 context: Context::new(Box::new(move || {
                     let (http, base_url) = (http.clone(), base_url.clone());
                     let (api_key, model) = (api_key.clone(), model.clone());

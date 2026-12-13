@@ -10,16 +10,16 @@ use async_openai::{
     config::OpenAIConfig,
     error::OpenAIError,
     types::chat::{
-        ChatCompletionMessageToolCallChunk, ChatCompletionRequestMessage,
-        ChatCompletionStreamOptions, ChatCompletionTools, CreateChatCompletionRequestArgs,
-        ReasoningEffort as Effort,
+        ChatCompletionMessageToolCallChunk, ChatCompletionStreamOptions, ChatCompletionTools,
+        CreateChatCompletionRequestArgs, ReasoningEffort as Effort,
     },
 };
 use futures::{Stream, StreamExt, stream, stream::BoxStream};
 use serde::Deserialize;
 use tokio::time::Instant;
 
-use crate::backend::{Backend, ReasoningEffort};
+use crate::backend::{Backend, ReasoningEffort, ReasoningHistory};
+use crate::message::Message;
 
 /// How long to wait before each of a turn's model requests after the first.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -58,6 +58,8 @@ pub struct ModelConfig {
     pub max_tokens: u32,
     /// Sent with each request when set; otherwise the server decides.
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// Which of the model's reasoning goes back to it.
+    pub reasoning_history: ReasoningHistory,
     /// Longest one model request may take, from sending it to the reply's
     /// end; `None` for no limit.
     pub request_timeout: Option<Duration>,
@@ -167,16 +169,21 @@ impl ModelClient {
     }
 
     /// Stream the model's reply: reasoning, text and tool-call fragments, in order.
-    /// Dropping the stream cancels the request. Past the time limit, the
+    /// A message's reasoning goes with it, under both names servers read it
+    /// by. Dropping the stream cancels the request. Past the time limit, the
     /// request is dropped and the stream ends with `TimedOut`.
     pub(crate) async fn stream_chat(
         &self,
-        messages: Vec<ChatCompletionRequestMessage>,
+        messages: Vec<Message>,
         tools: Vec<ChatCompletionTools>,
     ) -> Result<BoxStream<'static, Result<Delta>>> {
         let deadline = self
             .request_timeout
             .map(|limit| (Instant::now() + limit, limit));
+        let (messages, reasoning): (Vec<_>, Vec<_>) = messages
+            .into_iter()
+            .map(|m| (m.message, m.reasoning))
+            .unzip();
         let mut request = CreateChatCompletionRequestArgs::default();
         request
             .model(&self.model)
@@ -205,7 +212,17 @@ impl ModelClient {
                 ReasoningEffort::Max => Effort::Max,
             });
         }
-        let request = request.build()?;
+        let mut request = serde_json::to_value(request.build()?)?;
+        if let Some(sent) = request["messages"].as_array_mut() {
+            for (message, reasoning) in sent.iter_mut().zip(reasoning) {
+                if let Some(reasoning) = reasoning {
+                    // LM Studio, llama.cpp and older vLLM read the first;
+                    // OpenRouter and newer vLLM the second.
+                    message["reasoning_content"] = reasoning.clone().into();
+                    message["reasoning"] = reasoning.into();
+                }
+            }
+        }
         let chat = self.inner.chat();
         let sending = chat.create_stream_byot::<_, Chunk>(request);
         let stream = match deadline {
@@ -333,11 +350,12 @@ mod tests {
     use wiremock::matchers::body_partial_json;
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    fn user(text: &str) -> ChatCompletionRequestMessage {
-        ChatCompletionRequestMessage::User(ChatCompletionRequestUserMessage {
+    fn user(text: &str) -> Message {
+        ChatCompletionRequestUserMessage {
             content: ChatCompletionRequestUserMessageContent::Text(text.into()),
             name: None,
-        })
+        }
+        .into()
     }
 
     async fn client_for(response: ResponseTemplate) -> (MockServer, ModelClient) {

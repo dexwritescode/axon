@@ -15,6 +15,7 @@ use futures::StreamExt;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::message::Message;
 use crate::model::Delta;
 use crate::turn::{Agent, EMPTY, Used};
 
@@ -26,19 +27,32 @@ const HEADER: &str = "[Summary of the conversation so far]";
 
 /// The history once compacted: the summary, and an answer to it so the
 /// roles still alternate.
-pub(crate) fn history(summary: &str) -> Vec<ChatCompletionRequestMessage> {
+pub(crate) fn history(summary: &str) -> Vec<Message> {
     vec![
         ChatCompletionRequestUserMessage::from(format!("{HEADER}\n{summary}")).into(),
         ChatCompletionRequestAssistantMessage::from("Ok.").into(),
     ]
 }
 
-/// The tokens `messages` take, estimated on the high side.
-fn estimate(messages: &[ChatCompletionRequestMessage]) -> u64 {
-    tokens(serde_json::to_string(messages).map_or(0, |json| json.len()))
+/// The tokens `messages` take without their reasoning, estimated on the
+/// high side.
+fn estimate(messages: &[Message]) -> u64 {
+    messages
+        .iter()
+        .map(|m| tokens(serde_json::to_string(&m.message).map_or(0, |json| json.len())))
+        .sum()
 }
 
-fn tokens(bytes: usize) -> u64 {
+/// The tokens the reasoning of `messages` takes, estimated on the high side.
+pub(crate) fn reasoning(messages: &[Message]) -> u64 {
+    messages
+        .iter()
+        .filter_map(|m| m.reasoning.as_ref())
+        .map(|r| tokens(r.len()))
+        .sum()
+}
+
+pub(crate) fn tokens(bytes: usize) -> u64 {
     bytes as u64 / 3
 }
 
@@ -72,8 +86,8 @@ const SHORT: usize = 1000;
 
 /// Whether `message` starts an exchange: a user message, but not the
 /// summary a compaction put first, nor axon's nudge after an empty reply.
-fn starts_exchange(message: &ChatCompletionRequestMessage) -> bool {
-    match message {
+fn starts_exchange(message: &Message) -> bool {
+    match &message.message {
         ChatCompletionRequestMessage::User(user) => !matches!(
             &user.content,
             ChatCompletionRequestUserMessageContent::Text(text)
@@ -87,18 +101,14 @@ fn starts_exchange(message: &ChatCompletionRequestMessage) -> bool {
 /// 90 % of `limit`, tool output over 1 KB is shortened, oldest first, until
 /// it isn't. Only the request is shortened; the summary replaces this part
 /// of the history anyway.
-fn fit(
-    past: &[ChatCompletionRequestMessage],
-    mut size: u64,
-    limit: u64,
-) -> Vec<ChatCompletionRequestMessage> {
+fn fit(past: &[Message], mut size: u64, limit: u64) -> Vec<Message> {
     let mut input = past.to_vec();
     let over = |size: u64| size.saturating_mul(100) > limit.saturating_mul(ROOM);
     for message in &mut input {
         if !over(size) {
             break;
         }
-        let ChatCompletionRequestMessage::Tool(tool) = message else {
+        let ChatCompletionRequestMessage::Tool(tool) = &mut message.message else {
             continue;
         };
         let bytes = serde_json::to_string(&tool.content).map_or(0, |json| json.len());
@@ -116,10 +126,10 @@ fn fit(
 }
 
 /// The name of the tool whose call `id` is in `history`; "tool" if none is.
-fn tool_name(history: &[ChatCompletionRequestMessage], id: &str) -> String {
+fn tool_name(history: &[Message], id: &str) -> String {
     history
         .iter()
-        .filter_map(|message| match message {
+        .filter_map(|message| match &message.message {
             ChatCompletionRequestMessage::Assistant(reply) => reply.tool_calls.as_ref(),
             _ => None,
         })
@@ -145,7 +155,7 @@ pub(crate) struct Plan<'a> {
 }
 
 /// Whether `messages` hold an exchange, which a summary would sum up.
-pub(crate) fn has_exchange(messages: &[ChatCompletionRequestMessage]) -> bool {
+pub(crate) fn has_exchange(messages: &[Message]) -> bool {
     messages.iter().any(starts_exchange)
 }
 
@@ -153,7 +163,7 @@ pub(crate) fn has_exchange(messages: &[ChatCompletionRequestMessage]) -> bool {
 /// word for word. Up to `keep` exchanges are kept, but never all of them,
 /// and with a `limit` only as many as fit in a quarter of it, so the
 /// history isn't full again at the next prompt.
-fn cut(past: &[ChatCompletionRequestMessage], keep: usize, limit: Option<u64>) -> usize {
+fn cut(past: &[Message], keep: usize, limit: Option<u64>) -> usize {
     let starts: Vec<usize> = past
         .iter()
         .enumerate()
@@ -177,7 +187,7 @@ impl Agent {
     /// measured it, plus an estimate of the messages added since (tool
     /// output a cancelled turn left, say); all estimated before one did, or
     /// when the history was cut back since.
-    pub(crate) fn size(&self, history: &[ChatCompletionRequestMessage]) -> u64 {
+    pub(crate) fn size(&self, history: &[Message]) -> u64 {
         self.measured(history)
             .unwrap_or_else(|| self.estimate(history))
     }
@@ -185,7 +195,7 @@ impl Agent {
     /// The size as `size` gives it when a request measured part of it; None
     /// when it would be all estimated, which reads high: not enough to
     /// refuse a request on.
-    pub(crate) fn measured(&self, history: &[ChatCompletionRequestMessage]) -> Option<u64> {
+    pub(crate) fn measured(&self, history: &[Message]) -> Option<u64> {
         match *self.used.lock().expect("used lock") {
             Some(Used { tokens, messages }) if messages <= history.len() => {
                 Some(tokens + estimate(&history[messages..]))
@@ -196,7 +206,7 @@ impl Agent {
 
     /// Whether `history` is measured to be over `limit`: a request with it
     /// can't fit.
-    pub(crate) fn too_big(&self, history: &[ChatCompletionRequestMessage], limit: u64) -> bool {
+    pub(crate) fn too_big(&self, history: &[Message], limit: u64) -> bool {
         self.measured(history).is_some_and(|size| size > limit)
     }
 
@@ -211,7 +221,7 @@ impl Agent {
 
     /// A request's size with `history`, all estimated: the system prompt,
     /// the tools and the history.
-    fn estimate(&self, history: &[ChatCompletionRequestMessage]) -> u64 {
+    fn estimate(&self, history: &[Message]) -> u64 {
         let tools = serde_json::to_string(&self.tools).map_or(0, |json| json.len());
         tokens(self.system.len() + tools) + estimate(history)
     }
@@ -223,7 +233,7 @@ impl Agent {
     /// either.
     pub(crate) async fn compact_if_full(
         &self,
-        history: &mut Vec<ChatCompletionRequestMessage>,
+        history: &mut Vec<Message>,
         limit: Option<u64>,
         events: &mpsc::Sender<Event>,
         cancel: &CancellationToken,
@@ -250,7 +260,7 @@ impl Agent {
     /// summary if that worked; the turn tries once.
     pub(crate) async fn compact_turn_if_full(
         &self,
-        history: &mut Vec<ChatCompletionRequestMessage>,
+        history: &mut Vec<Message>,
         start: usize,
         limit: Option<u64>,
         events: &mpsc::Sender<Event>,
@@ -281,7 +291,7 @@ impl Agent {
     /// kept or shortened for size.
     pub(crate) async fn compact(
         &self,
-        history: &mut Vec<ChatCompletionRequestMessage>,
+        history: &mut Vec<Message>,
         plan: Plan<'_>,
         limit: Option<u64>,
         events: &mpsc::Sender<Event>,
@@ -336,18 +346,15 @@ impl Agent {
 
     /// The model's summary of `past`, paying particular attention to
     /// `focus` if given.
-    async fn summarize(
-        &self,
-        past: &[ChatCompletionRequestMessage],
-        focus: Option<&str>,
-    ) -> Result<String> {
+    async fn summarize(&self, past: &[Message], focus: Option<&str>) -> Result<String> {
         let instruction = match focus {
             Some(focus) => format!("{INSTRUCTION} Pay particular attention to: {focus}"),
             None => INSTRUCTION.to_string(),
         };
         let messages =
             std::iter::once(ChatCompletionRequestSystemMessage::from(self.system.clone()).into())
-                .chain(past.iter().cloned())
+                // The summary is of what was said, not thought.
+                .chain(past.iter().map(|m| m.message.clone().into()))
                 .chain(std::iter::once(
                     ChatCompletionRequestUserMessage::from(instruction).into(),
                 ))
@@ -388,7 +395,7 @@ mod tests {
 
     #[test]
     fn the_summary_and_the_nudge_after_an_empty_reply_start_no_exchange() {
-        let user = |text: &str| ChatCompletionRequestMessage::User(text.into());
+        let user = |text: &str| Message::from(ChatCompletionRequestMessage::User(text.into()));
         assert!(starts_exchange(&user("hi")));
         assert!(!starts_exchange(&history("s")[0]));
         assert!(!starts_exchange(&user(EMPTY)));

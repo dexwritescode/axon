@@ -9,19 +9,21 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use async_openai::types::chat::{
     ChatCompletionMessageToolCall, ChatCompletionMessageToolCalls,
-    ChatCompletionRequestAssistantMessageArgs, ChatCompletionRequestMessage,
-    ChatCompletionRequestSystemMessage, ChatCompletionRequestToolMessageArgs,
-    ChatCompletionRequestUserMessage, ChatCompletionTools, FunctionCall,
+    ChatCompletionRequestAssistantMessageArgs, ChatCompletionRequestSystemMessage,
+    ChatCompletionRequestToolMessageArgs, ChatCompletionRequestUserMessage, ChatCompletionTools,
+    FunctionCall,
 };
 use axon_protocol::{Change, Event, Exit, StopReason, ToolResult};
 use futures::StreamExt;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::backend::ReasoningHistory;
 use crate::background::Background;
-use crate::compact::Summary;
+use crate::compact::{self, Summary};
 use crate::context::Context;
 use crate::mcp::Mcp;
+use crate::message::Message;
 use crate::model::{Delta, ModelClient, RequestPause, ToolCall, ToolCalls};
 use crate::tools::{self, Action, Printed, Seen};
 
@@ -73,12 +75,15 @@ pub(crate) struct Agent {
     /// Exchanges at the end of the history that compaction keeps word for
     /// word, at most.
     pub(crate) keep_exchanges: usize,
+    /// Which of the model's reasoning goes back to it.
+    pub(crate) reasoning_history: ReasoningHistory,
     /// The model's context size.
     pub(crate) context: Context,
 }
 
 /// A request's size in tokens, its prompt and reply, as the server measured
-/// it.
+/// it, less the reasoning in both: which reasoning goes back is chosen per
+/// request.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Used {
     pub(crate) tokens: u64,
@@ -100,7 +105,7 @@ impl Agent {
     /// keeps across turns so an old answer can't match a new call.
     pub(crate) async fn turn(
         &self,
-        history: &mut Vec<ChatCompletionRequestMessage>,
+        history: &mut Vec<Message>,
         events: &mpsc::Sender<Event>,
         answers: &mut mpsc::UnboundedReceiver<Answer>,
         last_call: &mut u64,
@@ -155,12 +160,26 @@ impl Agent {
                     self.size(history)
                 );
             }
+            let from = match self.reasoning_history {
+                ReasoningHistory::Turn => start,
+                ReasoningHistory::All => 0,
+            };
+            let keep = self.reasoning_from(history, from);
             let messages = std::iter::once(system.clone().into())
-                .chain(history.iter().cloned())
+                .chain(history.iter().enumerate().map(|(i, m)| {
+                    if i >= keep {
+                        m.clone()
+                    } else {
+                        m.message.clone().into()
+                    }
+                }))
                 .collect();
             let began = Instant::now();
             let sent = history.len();
-            let reply = self.stream_reply(messages, sent, events, cancel).await?;
+            let thought = compact::reasoning(&history[keep..]);
+            let reply = self
+                .stream_reply(messages, sent, thought, events, cancel)
+                .await?;
             took = Some(began.elapsed());
             // A server loading the model on demand has it loaded now, so it
             // can say its size. Not after a timeout: that server may hang again.
@@ -182,7 +201,7 @@ impl Agent {
             }
             if reply.cancelled || reply.truncated || reply.timed_out.is_some() {
                 // Even when empty, so the next prompt doesn't follow a user message.
-                history.push(assistant_message(reply.text, &[])?);
+                history.push(assistant_message(reply.text, &[], reply.reasoning)?);
                 // Cut off at the token limit, then timed out waiting for the
                 // stream's end: it's the token limit that stopped it.
                 let stop = if reply.cancelled {
@@ -204,7 +223,11 @@ impl Agent {
             // Reasoning alone isn't an answer: often a tool call the server
             // left in it.
             let empty = reply.calls.is_empty() && reply.text.trim().is_empty();
-            history.push(assistant_message(reply.text, &reply.calls)?);
+            history.push(assistant_message(
+                reply.text,
+                &reply.calls,
+                reply.reasoning,
+            )?);
             if empty && !nudge {
                 nudge = true;
                 continue;
@@ -254,6 +277,24 @@ impl Agent {
         Ok(StopReason::MaxTurnRequests)
     }
 
+    /// Where in `history` the reasoning sent back starts: at `from`, or
+    /// later if all of it wouldn't fit in the context, dropping the oldest
+    /// first. A history too big without any is refused before this.
+    fn reasoning_from(&self, history: &[Message], from: usize) -> usize {
+        let from = from.min(history.len());
+        let Some(limit) = self.context.limit() else {
+            return from;
+        };
+        let room = limit.saturating_sub(self.size(history));
+        let mut thought = compact::reasoning(&history[from..]);
+        let mut cut = from;
+        while thought > room && cut < history.len() {
+            thought -= compact::reasoning(&history[cut..=cut]);
+            cut += 1;
+        }
+        cut
+    }
+
     fn saw(&self, seen: Seen) {
         let mut files = self.seen.lock().expect("seen lock");
         files.insert(seen.target, seen.hash);
@@ -283,8 +324,9 @@ impl Agent {
     /// dropped (which closes the connection) and the text so far is returned.
     async fn stream_reply(
         &self,
-        messages: Vec<ChatCompletionRequestMessage>,
+        messages: Vec<Message>,
         sent: usize,
+        thought: u64,
         events: &mpsc::Sender<Event>,
         cancel: &CancellationToken,
     ) -> Result<Reply> {
@@ -317,6 +359,7 @@ impl Agent {
                     events.send(Event::TextDelta { text: delta }).await?;
                 }
                 Delta::Reasoning(text) => {
+                    reply.reasoning.push_str(&text);
                     events.send(Event::ReasoningDelta { text }).await?;
                 }
                 Delta::ToolCall(chunk) => {
@@ -330,8 +373,11 @@ impl Agent {
                 Delta::Truncated => reply.truncated = true,
                 Delta::TimedOut(limit) => reply.timed_out = Some(limit),
                 Delta::Usage(tokens) => {
+                    // The reasoning sent, and the reply's, estimated on the
+                    // low side (4 bytes a token), so the size left reads high.
+                    let reasoning = thought + reply.reasoning.len() as u64 / 4;
                     let used = Used {
-                        tokens,
+                        tokens: tokens.saturating_sub(reasoning),
                         messages: sent + 1,
                     };
                     *self.used.lock().expect("used lock") = Some(used);
@@ -638,6 +684,8 @@ impl Asking<'_> {
 #[derive(Default)]
 struct Reply {
     text: String,
+    /// What the model thought before replying.
+    reasoning: String,
     calls: Vec<ToolCall>,
     cancelled: bool,
     /// Cut off at the token limit; its tool calls are incomplete.
@@ -646,7 +694,7 @@ struct Reply {
     timed_out: Option<Duration>,
 }
 
-fn assistant_message(text: String, calls: &[ToolCall]) -> Result<ChatCompletionRequestMessage> {
+fn assistant_message(text: String, calls: &[ToolCall], reasoning: String) -> Result<Message> {
     let mut message = ChatCompletionRequestAssistantMessageArgs::default();
     if !text.is_empty() || calls.is_empty() {
         message.content(text);
@@ -667,7 +715,10 @@ fn assistant_message(text: String, calls: &[ToolCall]) -> Result<ChatCompletionR
                 .collect::<Vec<_>>(),
         );
     }
-    Ok(message.build()?.into())
+    Ok(Message {
+        message: message.build()?.into(),
+        reasoning: (!reasoning.is_empty()).then_some(reasoning),
+    })
 }
 
 #[cfg(test)]
@@ -675,7 +726,7 @@ mod tests {
     use super::*;
     use crate::test_support::{
         agent, chunk, client_error, delta, end, prompt, prompt_answering, prompt_replying, reply,
-        respond, sent_messages, spawn_started, sse, tool_calls,
+        respond, sent_messages, spawn_limited, spawn_started, sse, tool_calls,
     };
     use axon_protocol::SessionHandle;
     use axon_protocol::{Change, Command};
@@ -685,6 +736,117 @@ mod tests {
     use tempfile::TempDir;
     use tokio::sync::mpsc;
     use wiremock::MockServer;
+
+    /// A reply that thinks `reasoning`, then lists `.` if `list`, or else
+    /// says "ok"; with `tokens`, the server measures the request at that.
+    fn thinking(reasoning: &str, list: bool, tokens: Option<u64>) -> wiremock::ResponseTemplate {
+        let mut chunks = vec![chunk(json!({"reasoning_content": reasoning}), None)];
+        if list {
+            chunks.push(chunk(
+                json!({"tool_calls": [{"index": 0, "id": "c1", "type": "function",
+                    "function": {"name": "list_dir", "arguments": r#"{"path":"."}"#}}]}),
+                Some("tool_calls"),
+            ));
+        } else {
+            chunks.push(chunk(json!({"content": "ok"}), Some("stop")));
+        }
+        if let Some(tokens) = tokens {
+            let usage = json!({
+                "id": "chatcmpl-test", "object": "chat.completion.chunk", "created": 0,
+                "model": "test-model", "choices": [],
+                "usage": {"prompt_tokens": tokens - 1, "completion_tokens": 1, "total_tokens": tokens}
+            });
+            chunks.push(usage.to_string());
+        }
+        sse(&chunks)
+    }
+
+    /// The reasoning each request sent with the assistant messages, as
+    /// `reasoning_content`, checking `reasoning` carries the same.
+    async fn sent_reasoning(server: &MockServer) -> Vec<Vec<Option<String>>> {
+        sent_messages(server)
+            .await
+            .iter()
+            .map(|messages| {
+                messages
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|m| m["role"] == "assistant")
+                    .map(|m| {
+                        assert_eq!(m["reasoning"], m["reasoning_content"], "{m}");
+                        m["reasoning_content"].as_str().map(String::from)
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Two turns: the first thinks before listing `.` and before its
+    /// answer, the second answers.
+    async fn two_turns(reasoning_history: ReasoningHistory) -> Vec<Vec<Option<String>>> {
+        let server = MockServer::start().await;
+        let dir = TempDir::new().unwrap();
+        let mut handle = spawn_started(Agent {
+            reasoning_history,
+            ..agent(&server, dir.path())
+        })
+        .await;
+        respond(&server, thinking("Plan A", true, None)).await;
+        respond(&server, thinking("Done", false, None)).await;
+        respond(&server, reply(&["fine"])).await;
+
+        prompt(&mut handle, "go").await;
+        prompt(&mut handle, "again").await;
+
+        sent_reasoning(&server).await
+    }
+
+    #[tokio::test]
+    async fn the_turns_reasoning_goes_back_and_an_earlier_turns_does_not() {
+        let some = |text: &str| Some(text.to_string());
+        assert_eq!(
+            two_turns(ReasoningHistory::Turn).await,
+            [vec![], vec![some("Plan A")], vec![None, None]]
+        );
+    }
+
+    #[tokio::test]
+    async fn with_all_every_turns_reasoning_goes_back() {
+        let some = |text: &str| Some(text.to_string());
+        assert_eq!(
+            two_turns(ReasoningHistory::All).await,
+            [
+                vec![],
+                vec![some("Plan A")],
+                vec![some("Plan A"), some("Done")]
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn reasoning_that_would_not_fit_goes_oldest_first() {
+        let server = MockServer::start().await;
+        let dir = TempDir::new().unwrap();
+        let sessions = TempDir::new().unwrap();
+        let store = crate::store::Store::new(sessions.path(), dir.path(), "test-model");
+        // About 1000 tokens of reasoning each: one fits in what's left of
+        // 1500, two don't. The sizes measured count the reasoning sent and
+        // thought, which the room left mustn't count twice.
+        let (first, second) = ("a".repeat(3000), "b".repeat(3000));
+        let mut handle = spawn_limited(agent(&server, dir.path()), 1500, store, sessions).await;
+        respond(&server, thinking(&first, true, Some(1100))).await;
+        respond(&server, thinking(&second, true, Some(2200))).await;
+        respond(&server, reply(&["done"])).await;
+
+        let events = prompt(&mut handle, "go").await;
+
+        assert_eq!(events.last(), Some(&end(StopReason::EndTurn)), "{events:?}");
+        assert_eq!(
+            sent_reasoning(&server).await,
+            [vec![], vec![Some(first)], vec![None, Some(second)]]
+        );
+    }
 
     /// A session in a directory holding notes.txt, which the model has read.
     async fn session_with_notes(max_requests: usize) -> (MockServer, TempDir, SessionHandle) {
@@ -1242,12 +1404,10 @@ mod tests {
     /// Run a turn directly with a one-slot event channel, cancelling as soon
     /// as the first event arrives. Returns the stop reason, the events and
     /// the history.
-    async fn cancel_after_first_event(
-        agent: &Agent,
-    ) -> (StopReason, Vec<Event>, Vec<ChatCompletionRequestMessage>) {
+    async fn cancel_after_first_event(agent: &Agent) -> (StopReason, Vec<Event>, Vec<Message>) {
         let (events, mut received) = mpsc::channel(1);
         let cancel = CancellationToken::new();
-        let mut history = vec![ChatCompletionRequestMessage::User("go".into())];
+        let mut history = vec![ChatCompletionRequestUserMessage::from("go").into()];
         let (_approve, mut approvals) = mpsc::unbounded_channel();
         let mut last_call = 0;
         let mut compacted = None;
