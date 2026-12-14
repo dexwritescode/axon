@@ -9,7 +9,6 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
-use async_openai::types::chat::ChatCompletionRequestMessage;
 use axon_protocol::{Event, Past, Resume};
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -17,6 +16,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::compact::Summary;
+use crate::message::Message;
 
 /// Upgrades an entry, as JSON, from the format before a version.
 type Migration = (&'static str, fn(Value) -> Value);
@@ -49,7 +49,7 @@ enum Kind {
         event: Event,
     },
     Message {
-        message: ChatCompletionRequestMessage,
+        message: Message,
     },
     /// The history so far was replaced by this summary of it, followed by
     /// its last `kept` messages.
@@ -68,7 +68,7 @@ pub(crate) struct Turn {
     /// The summary that replaced the history before this turn.
     pub(crate) compacted: Option<Summary>,
     events: Vec<Event>,
-    pub(crate) messages: Vec<ChatCompletionRequestMessage>,
+    pub(crate) messages: Vec<Message>,
 }
 
 impl Turn {
@@ -112,7 +112,7 @@ impl Turn {
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Saved {
     pub(crate) past: Vec<Past>,
-    pub(crate) history: Vec<ChatCompletionRequestMessage>,
+    pub(crate) history: Vec<Message>,
 }
 
 /// Where one session is saved.
@@ -480,7 +480,7 @@ mod tests {
         read(&fs::read_to_string(path).unwrap(), path)
     }
 
-    fn message(value: Value) -> ChatCompletionRequestMessage {
+    fn message(value: Value) -> Message {
         serde_json::from_value(value).unwrap()
     }
 

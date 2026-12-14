@@ -1,5 +1,6 @@
 //! Which kind of server Axon talks to, each with its own quirks on top of the
-//! OpenAI API, and how hard a reasoning model on it should think.
+//! OpenAI API, how hard a reasoning model on it should think, and which of
+//! its reasoning goes back to it.
 
 use std::str::FromStr;
 
@@ -78,6 +79,38 @@ impl FromStr for ReasoningEffort {
     }
 }
 
+/// Which of the model's reasoning later requests send back to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReasoningHistory {
+    /// The reasoning of every reply since the turn's prompt.
+    #[default]
+    Turn,
+    /// The reasoning of every reply, earlier turns' too.
+    All,
+}
+
+/// A reasoning history that isn't one of `ReasoningHistory::NAMES`.
+#[derive(Debug, thiserror::Error)]
+#[error("unknown reasoning history {0:?}; expected one of {names}", names = ReasoningHistory::NAMES.join(", "))]
+pub struct UnknownReasoningHistory(String);
+
+impl ReasoningHistory {
+    /// The names `from_str` accepts.
+    pub const NAMES: [&str; 2] = ["turn", "all"];
+}
+
+impl FromStr for ReasoningHistory {
+    type Err = UnknownReasoningHistory;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        match name {
+            "turn" => Ok(Self::Turn),
+            "all" => Ok(Self::All),
+            other => Err(UnknownReasoningHistory(other.into())),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,6 +141,18 @@ mod tests {
         assert_eq!(
             err,
             r#"unknown reasoning effort "off"; expected one of none, minimal, low, medium, high, xhigh, max"#
+        );
+    }
+
+    #[test]
+    fn every_reasoning_history_parses_and_an_unknown_one_lists_them() {
+        for name in ReasoningHistory::NAMES {
+            assert!(name.parse::<ReasoningHistory>().is_ok(), "{name}");
+        }
+        let err = "last".parse::<ReasoningHistory>().unwrap_err().to_string();
+        assert_eq!(
+            err,
+            r#"unknown reasoning history "last"; expected one of turn, all"#
         );
     }
 }

@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::compact::{Plan, Summary, has_exchange};
 use crate::mcp::Started;
+use crate::message::Message;
 use crate::store::{Saved, Store, Turn};
 use crate::turn::{Agent, Answer, UserReply};
 
@@ -106,7 +107,7 @@ async fn run(
                 let before = history.len();
                 let told = std::mem::take(&mut notices);
                 let input = with_notices(&told, text);
-                history.push(ChatCompletionRequestMessage::User(input.into()));
+                history.push(ChatCompletionRequestMessage::User(input.into()).into());
                 let (result, compacted) = turn(
                     &agent,
                     agent.context.limit(),
@@ -211,7 +212,7 @@ async fn run(
 /// `ContextUsed` and `TurnEnded`, `Cancelled` if `cancel` stopped it.
 async fn compact_now(
     agent: &Agent,
-    history: &mut Vec<ChatCompletionRequestMessage>,
+    history: &mut Vec<Message>,
     focus: Option<String>,
     store: &mut Store,
     cancel: &CancellationToken,
@@ -278,7 +279,7 @@ fn with_notices(notices: &[String], text: String) -> String {
 async fn turn(
     agent: &Agent,
     limit: Option<u64>,
-    history: &mut Vec<ChatCompletionRequestMessage>,
+    history: &mut Vec<Message>,
     last_call: &mut u64,
     commands: &mut mpsc::Receiver<Command>,
     events: &mpsc::Sender<Event>,
