@@ -47,4 +47,6 @@ An `AGENTS.md` at the top of the folder the model starts in joins its system pro
 
 Each run leaves its `work/` folder, `diff.patch` and `check.txt` in `evals/runs/NAME/<task>-<n>`, and adds a line to `evals/runs/NAME/results.jsonl`.
 
+A line counts the run's model requests (`requests`, compaction's summary requests and cancelled ones included) and adds up the token counts the server reported for them: `prompt_tokens`, `completion_tokens`, and, when the server gives them, `reasoning_tokens` (part of the completion) and `cached_tokens` (part of the prompt). A count no reply reported is left out rather than written as 0. Every request sends the whole history, so `prompt_tokens` counts it again each time.
+
 The runs share one cargo build folder, `<out>/target`, which is deleted at the end or on Ctrl+C. `CARGO_TARGET_DIR` must be unset.

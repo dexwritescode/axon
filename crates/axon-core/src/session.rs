@@ -699,11 +699,71 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(handle.events.recv().await, Some(delta("Hi")));
+        // The reply's counts, as the server reported them.
+        assert_eq!(
+            handle.events.recv().await,
+            Some(Event::Usage(axon_protocol::Usage {
+                prompt_tokens: Some(799),
+                completion_tokens: Some(1),
+                ..Default::default()
+            }))
+        );
         assert_eq!(
             handle.events.recv().await,
             Some(Event::ContextUsed { tokens: 800 })
         );
         assert_eq!(handle.events.recv().await, Some(end(StopReason::EndTurn)));
+    }
+
+    #[tokio::test]
+    async fn a_compactions_summary_request_is_counted() {
+        let server = MockServer::start().await;
+        respond(&server, reply_using(&["Hi"], 800)).await;
+        respond(&server, reply_using(&["Said hi."], 300)).await;
+        let root = tempfile::tempdir().unwrap();
+        let agent = agent(&server, Path::new("."));
+        let store = Store::new(root.path(), &agent.cwd, "test-model");
+        let mcp = async { Started::default() };
+        let mut handle = super::spawn(agent, mcp, store, Saved::default());
+        let usages = |events: Vec<Event>| -> Vec<Event> {
+            events
+                .into_iter()
+                .filter(|e| matches!(e, Event::Usage(_)))
+                .collect()
+        };
+        let until_end = async |handle: &mut SessionHandle| {
+            let mut events = Vec::new();
+            while let Some(event) = handle.events.recv().await {
+                let end = matches!(event, Event::TurnEnded { .. });
+                events.push(event);
+                if end {
+                    break;
+                }
+            }
+            events
+        };
+        let text = "hi".into();
+        handle
+            .commands
+            .send(Command::Prompt { text })
+            .await
+            .unwrap();
+        until_end(&mut handle).await;
+
+        let focus = None;
+        handle
+            .commands
+            .send(Command::Compact { focus })
+            .await
+            .unwrap();
+        let events = until_end(&mut handle).await;
+
+        let counted = axon_protocol::Usage {
+            prompt_tokens: Some(299),
+            completion_tokens: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(usages(events), [Event::Usage(counted)]);
     }
 
     #[tokio::test]
@@ -1151,7 +1211,7 @@ mod tests {
         let mut events = Vec::new();
         while let Some(event) = handle.events.recv().await {
             let done = matches!(event, Event::TurnEnded { .. });
-            if !matches!(event, Event::ContextUsed { .. }) {
+            if !matches!(event, Event::ContextUsed { .. } | Event::Usage(_)) {
                 events.push(event);
             }
             if done {
@@ -1177,7 +1237,7 @@ mod tests {
         let mut events = Vec::new();
         while let Some(event) = handle.events.recv().await {
             let done = matches!(event, Event::TurnEnded { .. });
-            if !matches!(event, Event::ContextUsed { .. }) {
+            if !matches!(event, Event::ContextUsed { .. } | Event::Usage(_)) {
                 events.push(event);
             }
             if done {
@@ -1505,17 +1565,19 @@ mod tests {
         let Some(Event::History { items }) = all.recv().await else {
             panic!("History should follow ContextUsed");
         };
+        // Each reply's usage is saved too, for measuring afterwards.
         assert_eq!(
-            items[..3],
+            items[..4],
             [
                 Past::Prompt("hi".into()),
                 Past::Event(delta("Hello")),
+                Past::Event(Event::Usage(Default::default())),
                 Past::Event(end(StopReason::EndTurn)),
             ]
         );
-        assert_eq!(items[3], Past::Prompt("fails".into()));
-        assert!(matches!(&items[4], Past::Event(Event::Error { .. })));
-        assert_eq!(items[5], Past::Event(end(StopReason::EndTurn)));
+        assert_eq!(items[4], Past::Prompt("fails".into()));
+        assert!(matches!(&items[5], Past::Event(Event::Error { .. })));
+        assert_eq!(items[6], Past::Event(end(StopReason::EndTurn)));
 
         let mut handle = SessionHandle {
             id,

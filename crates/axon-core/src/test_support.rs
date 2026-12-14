@@ -264,7 +264,9 @@ async fn spawn_mcp_saving(
                 event = all.recv() => event,
             };
             match event {
-                Some(Event::ToolCallStreaming { .. } | Event::ContextUsed { .. }) => {}
+                Some(
+                    Event::ToolCallStreaming { .. } | Event::ContextUsed { .. } | Event::Usage(_),
+                ) => {}
                 Some(event) => {
                     if tx.send(event).await.is_err() {
                         break;
@@ -327,7 +329,7 @@ pub(crate) async fn prompt_replying(
         .unwrap();
     let mut events = Vec::new();
     while let Some(event) = handle.events.recv().await {
-        if matches!(event, Event::ContextUsed { .. }) {
+        if matches!(event, Event::ContextUsed { .. } | Event::Usage(_)) {
             continue;
         }
         for command in reply(&event) {

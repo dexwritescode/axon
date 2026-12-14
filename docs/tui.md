@@ -77,4 +77,4 @@ Axon saves the session after each turn, in `~/.axon/sessions` (`%USERPROFILE%\.a
 | `axon --continue` | The last session used in the current folder |
 | `axon --resume <id>` | The session in the current folder whose id starts with `<id>` |
 
-A resumed session shows its history, and the model gets the conversation so far.
+A resumed session shows its history, and the model gets the conversation so far. The saved session also keeps each model reply's token counts as the server reported them (a `usage` event), so it can be measured afterwards; they aren't shown.

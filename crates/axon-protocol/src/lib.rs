@@ -84,6 +84,11 @@ pub enum Event {
     /// The model's plan for the work, as it last set it with the
     /// `update_plan` tool: the whole list each time. Empty clears it.
     Plan { steps: Vec<Step> },
+    /// A model request's token counts, as the server reported them, with the
+    /// counts it didn't report left out. Sent once for every request: after
+    /// its reply, when it's cancelled (with no counts, as servers report
+    /// them last), and for a compaction's summary request.
+    Usage(Usage),
     /// The turn waits up to `secs` seconds (rounded up) before its next
     /// model request.
     Paused { secs: u64 },
@@ -121,6 +126,37 @@ pub enum StepStatus {
     Pending,
     InProgress,
     Completed,
+}
+
+/// Token counts, as the server reported them; each `None` when it didn't,
+/// so a server that doesn't say isn't taken for zero use.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Usage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_tokens: Option<u64>,
+    /// The part of `completion_tokens` spent reasoning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
+    /// The part of `prompt_tokens` the server had cached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u64>,
+}
+
+impl Usage {
+    /// Add `other`'s counts; a count stays `None` until one is reported.
+    pub fn add(&mut self, other: &Usage) {
+        let add = |sum: &mut Option<u64>, count: Option<u64>| {
+            if let Some(count) = count {
+                *sum = Some(sum.unwrap_or(0) + count);
+            }
+        };
+        add(&mut self.prompt_tokens, other.prompt_tokens);
+        add(&mut self.completion_tokens, other.completion_tokens);
+        add(&mut self.reasoning_tokens, other.reasoning_tokens);
+        add(&mut self.cached_tokens, other.cached_tokens);
+    }
 }
 
 /// A change a tool call wants to make, shown to the user for approval.
@@ -386,6 +422,16 @@ mod tests {
             json!({"type": "plan", "steps": [{"step": "hi", "status": "in_progress"}]}),
         );
         same(
+            Event::Usage(Usage {
+                prompt_tokens: Some(15),
+                completion_tokens: Some(10),
+                reasoning_tokens: Some(4),
+                cached_tokens: None,
+            }),
+            json!({"type": "usage", "prompt_tokens": 15, "completion_tokens": 10, "reasoning_tokens": 4}),
+        );
+        same(Event::Usage(Usage::default()), json!({"type": "usage"}));
+        same(
             Event::Paused { secs: 30 },
             json!({"type": "paused", "secs": 30}),
         );
@@ -482,5 +528,32 @@ mod tests {
         same(StopReason::MaxTurnRequests, json!("max_turn_requests"));
         same(StopReason::Cancelled, json!("cancelled"));
         same(StopReason::MaxTokens, json!("max_tokens"));
+    }
+
+    #[test]
+    fn usage_adds_up_what_was_reported_and_leaves_the_rest_unknown() {
+        let mut sum = Usage::default();
+        sum.add(&Usage {
+            prompt_tokens: Some(100),
+            completion_tokens: Some(20),
+            reasoning_tokens: None,
+            cached_tokens: None,
+        });
+        sum.add(&Usage {
+            prompt_tokens: Some(150),
+            completion_tokens: Some(30),
+            reasoning_tokens: Some(12),
+            cached_tokens: None,
+        });
+
+        assert_eq!(
+            sum,
+            Usage {
+                prompt_tokens: Some(250),
+                completion_tokens: Some(50),
+                reasoning_tokens: Some(12),
+                cached_tokens: None,
+            }
+        );
     }
 }

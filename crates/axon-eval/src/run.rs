@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use axon_protocol::{
-    Command, Event, Exit, Resume, SessionFactory, SessionHandle, StopReason, ToolResult,
+    Command, Event, Exit, Resume, SessionFactory, SessionHandle, StopReason, ToolResult, Usage,
 };
 use process_wrap::tokio::*;
 use serde::Serialize;
@@ -63,6 +63,12 @@ pub struct Outcome {
     pub errors: Vec<String>,
     /// How long the model's turn took.
     pub secs: f64,
+    /// Model requests that got a reply.
+    pub requests: usize,
+    /// The replies' token counts added up; a count no reply reported is
+    /// left out.
+    #[serde(flatten)]
+    pub usage: Usage,
 }
 
 #[derive(Debug)]
@@ -136,6 +142,8 @@ pub async fn run(
         command_failures: turn.command_failures,
         errors: turn.errors,
         secs,
+        requests: turn.requests,
+        usage: turn.usage,
     }))
 }
 
@@ -152,6 +160,8 @@ struct Turn {
     tool_failures: usize,
     command_failures: usize,
     errors: Vec<String>,
+    requests: usize,
+    usage: Usage,
 }
 
 /// Sends `prompt`, approves every change, and counts what happens until the
@@ -198,6 +208,10 @@ async fn drive(mut session: SessionHandle, prompt: &str, limit: Duration) -> Tur
                 _ => {}
             },
             Event::Error { message } => turn.errors.push(message),
+            Event::Usage(usage) => {
+                turn.requests += 1;
+                turn.usage.add(&usage);
+            }
             Event::TurnEnded { stop } => {
                 turn.stop = Some(stop);
                 break;
@@ -347,6 +361,15 @@ pub(crate) mod tests {
                 };
                 let stop = match stub {
                     Stub::Fix | Stub::FixAndCommit => {
+                        let usage = |prompt, completion, reasoning| {
+                            Event::Usage(Usage {
+                                prompt_tokens: Some(prompt),
+                                completion_tokens: Some(completion),
+                                reasoning_tokens: reasoning,
+                                cached_tokens: None,
+                            })
+                        };
+                        send(usage(1000, 200, Some(150))).await;
                         let name = "write_file".into();
                         let args = r#"{"path":"notes.txt"}"#.into();
                         send(Event::ToolCallStarted { id: 1, name, args }).await;
@@ -366,6 +389,7 @@ pub(crate) mod tests {
                         }
                         let result = ToolResult::Output("ok".into());
                         send(Event::ToolCallFinished { id: 1, result }).await;
+                        send(usage(1300, 20, None)).await;
                         StopReason::EndTurn
                     }
                     Stub::Fail => {
@@ -464,6 +488,19 @@ pub(crate) mod tests {
         assert_eq!(outcome.session, "s1");
         assert_eq!(outcome.stop, Some(StopReason::EndTurn));
         assert_eq!(outcome.tool_calls, 1);
+        assert_eq!(outcome.requests, 2);
+        assert_eq!(
+            outcome.usage,
+            Usage {
+                prompt_tokens: Some(2300),
+                completion_tokens: Some(220),
+                reasoning_tokens: Some(150),
+                cached_tokens: None,
+            }
+        );
+        let line = serde_json::to_value(&outcome).unwrap();
+        assert_eq!(line["prompt_tokens"], 2300);
+        assert!(line.get("cached_tokens").is_none(), "{line}");
         let diff = diff(root.path());
         assert!(
             diff.contains("-broken") && diff.contains("+fixed"),
