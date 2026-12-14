@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::mem;
 use std::time::{Duration, Instant};
 
-use axon_protocol::{Change, Command, Event, Past, StopReason, ToolResult};
+use axon_protocol::{Change, Command, Event, Past, Step, StopReason, ToolResult};
 use chrono::{DateTime, Local};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 
@@ -13,6 +13,7 @@ use crate::status::StatusLine;
 
 /// The tool that asks the user a question; its call shows as the question.
 const ASK_USER: &str = "ask_user";
+const UPDATE_PLAN: &str = "update_plan";
 
 /// History rows one wheel notch scrolls.
 const WHEEL_ROWS: u32 = 3;
@@ -213,6 +214,8 @@ pub(crate) enum Committed {
         before: u64,
         after: u64,
     },
+    /// The model's plan, as it set it.
+    Plan(Vec<Step>),
 }
 
 impl App {
@@ -577,8 +580,8 @@ impl App {
                 self.set_activity(Activity::Running(name.clone()));
                 self.calls.insert(id, name.clone());
                 let mut committed = self.take_reply();
-                // The question shows instead.
-                if name != ASK_USER {
+                // The question, or the plan, shows instead.
+                if name != ASK_USER && name != UPDATE_PLAN {
                     committed.push(Committed::ToolCall { name, args });
                 }
                 committed
@@ -605,6 +608,10 @@ impl App {
                 self.end_reason();
                 self.end_question();
                 let name = self.calls.remove(&id).unwrap_or_default();
+                // The plan shows instead, unless it was refused.
+                if name == UPDATE_PLAN && matches!(result, ToolResult::Output(_)) {
+                    return Vec::new();
+                }
                 vec![Committed::ToolResult { name, result }]
             }
             Event::Paused { secs } => {
@@ -631,6 +638,7 @@ impl App {
                 Vec::new()
             }
             Event::Compacted { before, after } => vec![Committed::Compacted { before, after }],
+            Event::Plan { steps } => vec![Committed::Plan(steps)],
             // Not shown yet (todo); the model still hears of it with the next prompt.
             Event::CommandFinished { .. } => Vec::new(),
             Event::History { items } => items
@@ -1202,6 +1210,43 @@ mod tests {
 
     fn finished(result: ToolResult) -> Event {
         Event::ToolCallFinished { id: 7, result }
+    }
+
+    #[test]
+    fn a_plan_shows_instead_of_its_tool_call_unless_it_is_refused() {
+        let mut app = busy_app();
+        let started = |app: &mut App| {
+            app.on_event(Event::ToolCallStarted {
+                id: 7,
+                name: UPDATE_PLAN.into(),
+                args: "{}".into(),
+            })
+        };
+        let steps = vec![Step {
+            step: "lock".into(),
+            status: axon_protocol::StepStatus::Pending,
+        }];
+
+        assert_eq!(started(&mut app), []);
+        assert_eq!(
+            app.on_event(Event::Plan {
+                steps: steps.clone()
+            }),
+            [Committed::Plan(steps)]
+        );
+        assert_eq!(
+            app.on_event(finished(ToolResult::Output("Plan updated.".into()))),
+            []
+        );
+        started(&mut app);
+        let refused = ToolResult::Failed("only one step can be in_progress at a time".into());
+        assert_eq!(
+            app.on_event(finished(refused.clone())),
+            [Committed::ToolResult {
+                name: UPDATE_PLAN.into(),
+                result: refused
+            }]
+        );
     }
 
     #[test]

@@ -81,6 +81,9 @@ pub enum Event {
     QuestionAsked { id: u64, question: String },
     /// The tool call `id` has finished.
     ToolCallFinished { id: u64, result: ToolResult },
+    /// The model's plan for the work, as it last set it with the
+    /// `update_plan` tool: the whole list each time. Empty clears it.
+    Plan { steps: Vec<Step> },
     /// The turn waits up to `secs` seconds (rounded up) before its next
     /// model request.
     Paused { secs: u64 },
@@ -102,6 +105,22 @@ pub enum Event {
     /// `ContextLimit` and `ContextUsed`, only when there is something.
     #[serde(skip)]
     History { items: Vec<Past> },
+}
+
+/// A step of the model's plan.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Step {
+    pub step: String,
+    pub status: StepStatus,
+}
+
+/// Where a step of the plan stands.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepStatus {
+    Pending,
+    InProgress,
+    Completed,
 }
 
 /// A change a tool call wants to make, shown to the user for approval.
@@ -356,6 +375,15 @@ mod tests {
                 result: ToolResult::Rejected,
             },
             json!({"type": "tool_call_finished", "id": 1, "result": {"type": "rejected"}}),
+        );
+        same(
+            Event::Plan {
+                steps: vec![Step {
+                    step: text(),
+                    status: StepStatus::InProgress,
+                }],
+            },
+            json!({"type": "plan", "steps": [{"step": "hi", "status": "in_progress"}]}),
         );
         same(
             Event::Paused { secs: 30 },

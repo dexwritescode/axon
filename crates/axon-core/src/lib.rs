@@ -168,6 +168,7 @@ impl SessionFactory for CoreFactory {
                 seen: Default::default(),
                 background: Default::default(),
                 used: Default::default(),
+                plan: Default::default(),
                 keep_exchanges: self.config.compact_keep_exchanges,
                 reasoning_history: self.config.reasoning_history,
                 context: Context::new(Box::new(move || {

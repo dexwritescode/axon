@@ -13,7 +13,7 @@ use async_openai::types::chat::{
     ChatCompletionRequestToolMessageArgs, ChatCompletionRequestUserMessage, ChatCompletionTools,
     FunctionCall,
 };
-use axon_protocol::{Change, Event, Exit, StopReason, ToolResult};
+use axon_protocol::{Change, Event, Exit, Step, StopReason, ToolResult};
 use futures::StreamExt;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -79,6 +79,8 @@ pub(crate) struct Agent {
     pub(crate) reasoning_history: ReasoningHistory,
     /// The model's context size.
     pub(crate) context: Context,
+    /// The model's plan as it last set it; empty without one.
+    pub(crate) plan: Mutex<Vec<Step>>,
 }
 
 /// A request's size in tokens, its prompt and reply, as the server measured
@@ -477,6 +479,11 @@ impl Agent {
                     },
                     _ = asking.cancel.cancelled() => Outcome::cancelled(),
                 },
+                Ok(Action::Plan(steps)) => {
+                    *self.plan.lock().expect("plan lock") = steps.clone();
+                    events.send(Event::Plan { steps }).await?;
+                    Outcome::output("Plan updated.".into())
+                }
                 Ok(Action::Ask { question }) => match asking.question(question, events).await? {
                     Some(Some(answer)) => Outcome::output(answer),
                     Some(None) => Outcome::output(NO_ANSWER.into()),
@@ -2120,6 +2127,35 @@ mod tests {
         respond(&server, reply(&["Ok."])).await;
         prompt(&mut handle, "never mind").await;
         assert_eq!(sent_messages(&server).await[1][2]["content"], CANCELLED);
+    }
+
+    #[tokio::test]
+    async fn a_plan_is_shown_and_kept_and_a_bad_one_is_refused() {
+        let (server, _dir, mut handle) = session_with_notes(25).await;
+        let plan = r#"{"steps":[{"step":"lock","status":"in_progress"}]}"#;
+        let bad = r#"{"steps":[{"step":"lock","status":"done"}]}"#;
+        respond(&server, tool_calls(&[("c1", "update_plan", plan)])).await;
+        respond(&server, tool_calls(&[("c2", "update_plan", bad)])).await;
+        respond(&server, reply(&["Ok."])).await;
+
+        let events = prompt(&mut handle, "go").await;
+
+        let steps = vec![Step {
+            step: "lock".into(),
+            status: axon_protocol::StepStatus::InProgress,
+        }];
+        let plans: Vec<_> = events
+            .iter()
+            .filter(|e| matches!(e, Event::Plan { .. }))
+            .collect();
+        assert_eq!(plans, [&Event::Plan { steps }]);
+        assert!(events.contains(&finished(1, ToolResult::Output("Plan updated.".into()))));
+        assert!(events.contains(&finished(
+            2,
+            ToolResult::Failed(
+                "each step's status must be pending, in_progress or completed".into()
+            )
+        )));
     }
 
     #[tokio::test]

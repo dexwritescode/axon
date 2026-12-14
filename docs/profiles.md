@@ -31,7 +31,7 @@ Every field is optional.
 | `mcp_servers` | MCP servers every session with this profile connects to, by name; see below |
 | `mcp_exclude_scopes` | Scopes whose [MCP servers](mcp.md) this profile's sessions leave out: `"user"`, `"local"` |
 
-The built-in tools are `read_file`, `list_dir`, `grep`, `find`, `write_file`, `edit_file`, `run_command` and `ask_user`. `command_output` and `stop_command` come with `run_command`: they show a [background command](acp.md#background-commands)'s output and stop one. `ask_user` lets the model ask the user a question mid-turn and get the answer back; see [Questions](tui.md#questions) in the TUI. Over ACP it's a form the editor shows ([ACP](acp.md#questions)); in evals the model always gets "The user didn't answer."
+The built-in tools are `read_file`, `list_dir`, `grep`, `find`, `write_file`, `edit_file`, `run_command`, `update_plan` and `ask_user`. `command_output` and `stop_command` come with `run_command`: they show a [background command](acp.md#background-commands)'s output and stop one. `ask_user` lets the model ask the user a question mid-turn and get the answer back; see [Questions](tui.md#questions) in the TUI. Over ACP it's a form the editor shows ([ACP](acp.md#questions)); in evals the model always gets "The user didn't answer." `update_plan` keeps the model's [plan](plan.md).
 
 ## MCP servers
 

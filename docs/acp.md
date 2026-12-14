@@ -16,6 +16,7 @@ Zed starts `axon` itself, so install it on your PATH first with `cargo install -
 - Streamed replies, reasoning and tool calls
 - Approval through `session/request_permission` for file changes (with a diff), commands and MCP tools
 - The model's questions (`ask_user`) through `elicitation/create`, for clients that show forms
+- The model's [plan](plan.md) (`update_plan`) as a `plan` session update
 - Background commands, reported when they end ([below](#background-commands))
 - The `/compact [focus]` slash command, listed with `available_commands_update` when a session starts; see [Session compaction](compaction.md#compact)
 
