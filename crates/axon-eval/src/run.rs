@@ -6,7 +6,7 @@ use std::io::{self, Read};
 use std::path::Path;
 use std::process::Stdio;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 use axon_protocol::{
@@ -284,6 +284,9 @@ async fn checkout(repo: &Path, commit: &str, dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Copies `from` to `to`, each file modified now: a copy can keep its
+/// source's older time, and cargo would then take an earlier run's build of
+/// the same files, fixed, for this copy's.
 fn copy_dir(from: &Path, to: &Path) -> Result<()> {
     fs::create_dir_all(to).with_context(|| format!("{}", to.display()))?;
     for entry in fs::read_dir(from).with_context(|| format!("{}", from.display()))? {
@@ -294,9 +297,25 @@ fn copy_dir(from: &Path, to: &Path) -> Result<()> {
         } else {
             fs::copy(entry.path(), &target)
                 .with_context(|| format!("{}", entry.path().display()))?;
+            touch(&target).with_context(|| format!("{}", target.display()))?;
         }
     }
     Ok(())
+}
+
+/// Sets `path`'s modified time to now, without needing to write to it, so a
+/// read-only file works too.
+fn touch(path: &Path) -> io::Result<()> {
+    // Its owner may set a file's times through a read-only handle.
+    #[cfg(not(windows))]
+    let file = fs::File::open(path)?;
+    // FILE_WRITE_ATTRIBUTES: allowed on a read-only file.
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::File::options().access_mode(0x100).open(path)?
+    };
+    file.set_modified(SystemTime::now())
 }
 
 /// Deletes the build output under `dir`, keeping `.git`.
@@ -454,6 +473,35 @@ pub(crate) mod tests {
             commit: None,
             spec,
         }
+    }
+
+    #[test]
+    fn a_copy_is_modified_now_not_when_its_source_was_read_only_or_not() {
+        let root = tempfile::tempdir().unwrap();
+        let from = root.path().join("from");
+        fs::create_dir_all(from.join("src")).unwrap();
+        fs::write(from.join("src/lib.rs"), "fn a() {}\n").unwrap();
+        fs::write(from.join("fixture.txt"), "keep\n").unwrap();
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        for name in ["src/lib.rs", "fixture.txt"] {
+            let file = fs::File::options().write(true).open(from.join(name));
+            file.unwrap().set_modified(old).unwrap();
+        }
+        let mut read_only = fs::metadata(from.join("fixture.txt"))
+            .unwrap()
+            .permissions();
+        read_only.set_readonly(true);
+        fs::set_permissions(from.join("fixture.txt"), read_only).unwrap();
+        let before = SystemTime::now() - Duration::from_secs(1);
+
+        copy_dir(&from, &root.path().join("to")).unwrap();
+
+        for name in ["src/lib.rs", "fixture.txt"] {
+            let copied = fs::metadata(root.path().join("to").join(name)).unwrap();
+            assert!(copied.modified().unwrap() >= before, "{name}");
+        }
+        let fixture = fs::metadata(root.path().join("to/fixture.txt")).unwrap();
+        assert!(fixture.permissions().readonly());
     }
 
     const QUICK: Limits = Limits {
