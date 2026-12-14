@@ -24,7 +24,7 @@ To set the context size in LM Studio, load the model with `lms load qwen/qwen3.6
 | `AXON_REASONING_HISTORY` | `turn` | Which of the model's reasoning goes back to it with later requests: `turn` for every reply's since the current prompt, `all` for every reply's in the session. See [Reasoning sent back](#reasoning-sent-back) |
 | `AXON_REQUEST_TIMEOUT_SECS` | `300` | Longest one model request may take, from sending it to the reply's end; `0` for no limit. A reply past it is dropped and the turn ends with an error, keeping what the turn did so far; a compaction summary past it is not used, and the history is kept |
 | `AXON_COMPACT_KEEP_EXCHANGES` | `1` | Exchanges at the end of the history kept word for word when it's compacted, at most; `0` for none. See [Session compaction](compaction.md#keeping-the-last-exchanges) |
-| `AXON_MAX_TURN_REQUESTS` | `50` | Model requests one prompt may make before the turn stops; `0` is not allowed |
+| `AXON_MAX_TURN_REQUESTS` | `0` | Model requests one prompt may make before the turn stops; `0` means no limit. Esc stops a turn at any time |
 
 `none` turns thinking off where the server supports it, as LM Studio does for Qwen. A server may reject a value it doesn't support.
 

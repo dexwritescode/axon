@@ -32,7 +32,7 @@ fn live_config() -> model::ModelConfig {
         reasoning_history: Default::default(),
         request_timeout: None,
         compact_keep_exchanges: 1,
-        max_turn_requests: 50,
+        max_turn_requests: None,
     }
 }
 

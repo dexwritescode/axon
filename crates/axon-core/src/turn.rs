@@ -61,8 +61,9 @@ pub(crate) struct Agent {
     pub(crate) tools: Vec<ChatCompletionTools>,
     /// Runs the offered tools that come from MCP servers.
     pub(crate) mcp: Mcp,
-    /// Model requests per prompt before the turn stops.
-    pub(crate) max_requests: usize,
+    /// Model requests per prompt before the turn stops; `None` means no
+    /// limit.
+    pub(crate) max_requests: Option<usize>,
     /// Wait between a turn's model requests.
     pub(crate) request_pause: RequestPause,
     /// Each file's content hash as the model last read or wrote it.
@@ -123,7 +124,9 @@ impl Agent {
         let mut took = None;
         // Asked once a turn: a server that can't say would cost a probe per request.
         let mut asked = false;
-        for _ in 0..self.max_requests {
+        let mut requests = 0;
+        while self.max_requests.is_none_or(|max| requests < max) {
+            requests += 1;
             if let Some(took) = took
                 && !self
                     .pause(self.request_pause.after(took), events, cancel)
@@ -854,7 +857,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         fs::write(dir.path().join("notes.txt"), "remember the milk\n").unwrap();
         let agent = Agent {
-            max_requests,
+            max_requests: Some(max_requests),
             ..agent(&server, dir.path())
         };
         has_read(&agent, "notes.txt");
@@ -1054,6 +1057,26 @@ mod tests {
 
         assert_eq!(events.last(), Some(&end(StopReason::MaxTurnRequests)));
         assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn with_no_request_limit_the_turn_runs_until_the_model_is_done() {
+        let server = MockServer::start().await;
+        let dir = TempDir::new().unwrap();
+        let agent = Agent {
+            max_requests: None,
+            ..agent(&server, dir.path())
+        };
+        let mut handle = spawn_started(agent).await;
+        for _ in 0..60 {
+            respond(&server, tool_calls(&[("c", "list_dir", "{}")])).await;
+        }
+        respond(&server, reply(&["Done."])).await;
+
+        let events = prompt(&mut handle, "loop").await;
+
+        assert_eq!(events.last(), Some(&end(StopReason::EndTurn)));
+        assert_eq!(server.received_requests().await.unwrap().len(), 61);
     }
 
     #[tokio::test]

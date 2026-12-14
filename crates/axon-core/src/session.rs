@@ -653,7 +653,7 @@ mod tests {
         .unwrap();
         let mut agent = agent(&server, cwd.path());
         // The turn ends after the tool, with no request measuring its output.
-        agent.max_requests = 1;
+        agent.max_requests = Some(1);
         *agent.used.lock().unwrap() = Some(crate::turn::Used {
             tokens: 10,
             messages: 0,
