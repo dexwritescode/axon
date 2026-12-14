@@ -10,13 +10,14 @@ use async_openai::types::chat::{
     ChatCompletionRequestMessage, ChatCompletionRequestSystemMessage,
     ChatCompletionRequestUserMessage, ChatCompletionRequestUserMessageContent,
 };
-use axon_protocol::Event;
+use axon_protocol::{Event, StepStatus};
 use futures::StreamExt;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::message::Message;
 use crate::model::Delta;
+use crate::tools::plan;
 use crate::turn::{Agent, EMPTY, Used};
 
 /// What the model is asked, after the history.
@@ -95,6 +96,21 @@ fn starts_exchange(message: &Message) -> bool {
         ),
         _ => false,
     }
+}
+
+/// `input` for the summary request without the plan an earlier summary
+/// ended with: the new summary gets the current plan, and an old copy
+/// summed up into it would contradict that.
+fn without_plan(mut input: Vec<Message>) -> Vec<Message> {
+    if let Some(first) = input.first_mut()
+        && let ChatCompletionRequestMessage::User(user) = &mut first.message
+        && let ChatCompletionRequestUserMessageContent::Text(text) = &mut user.content
+        && text.starts_with(HEADER)
+        && let Some(at) = text.find(&format!("\n\n{}", plan::HEADER))
+    {
+        text.truncate(at);
+    }
+    input
 }
 
 /// `past` for the summary request, of about `size` tokens: if that is over
@@ -317,6 +333,7 @@ impl Agent {
             }
             None => past[..cut].to_vec(),
         };
+        let input = without_plan(input);
         let summary = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Ok(None),
@@ -329,6 +346,13 @@ impl Agent {
                 events.send(Event::Error { message }).await?;
                 return Ok(None);
             }
+        };
+        // The plan goes on after the summary, so the model keeps it; not
+        // once every step is done, or it would pull the model back to it.
+        let steps = self.plan.lock().expect("plan lock").clone();
+        let summary = match steps.iter().all(|s| s.status == StepStatus::Completed) {
+            true => summary,
+            false => format!("{summary}\n\n{}", plan::text(&steps)),
         };
         let kept = past.len() - cut;
         let mut compacted = self::history(&summary);

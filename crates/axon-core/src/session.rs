@@ -4,7 +4,7 @@ use std::pin::pin;
 
 use anyhow::Result;
 use async_openai::types::chat::ChatCompletionRequestMessage;
-use axon_protocol::{Command, Event, SessionHandle, StopReason};
+use axon_protocol::{Command, Event, Past, SessionHandle, StopReason};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -56,6 +56,14 @@ async fn run(
     let tokens = agent.size(&saved.history);
     if events.send(Event::ContextUsed { tokens }).await.is_err() {
         return;
+    }
+    // A resumed session goes on with the plan it last had.
+    let steps = saved.past.iter().rev().find_map(|item| match item {
+        Past::Event(Event::Plan { steps }) => Some(steps.clone()),
+        _ => None,
+    });
+    if let Some(steps) = steps {
+        *agent.plan.lock().expect("plan lock") = steps;
     }
     if !saved.past.is_empty() {
         let items = saved.past;
@@ -1355,6 +1363,101 @@ mod tests {
                 {"role": "user", "content": "remind me"},
             ])
         );
+    }
+
+    const PLAN: &str = r#"{"steps":[{"step":"read the store","status":"completed"},{"step":"add the lock","status":"in_progress"}]}"#;
+    const PLAN_TEXT: &str =
+        "[Your plan, as you last set it with update_plan]\n[x] read the store\n[>] add the lock";
+
+    /// The session saved in `root`, resumed, with its first events read up
+    /// to `History`.
+    async fn resume(server: &MockServer, root: &Path, cwd: &Path) -> SessionHandle {
+        let (store, saved) = open(root, cwd);
+        let mut handle = super::spawn(
+            agent(server, cwd),
+            async { Started::default() },
+            store,
+            saved,
+        );
+        while let Some(event) = handle.events.recv().await {
+            if matches!(event, Event::History { .. }) {
+                break;
+            }
+        }
+        handle
+    }
+
+    async fn close(mut handle: SessionHandle) {
+        drop(handle.commands);
+        while handle.events.recv().await.is_some() {}
+    }
+
+    #[tokio::test]
+    async fn the_plan_is_kept_through_resuming_and_compaction() {
+        let server = MockServer::start().await;
+        respond(&server, tool_calls(&[("c1", "update_plan", PLAN)])).await;
+        respond(&server, reply(&["Started."])).await;
+        respond(&server, reply(&["Locking sessions."])).await;
+        respond(&server, reply(&["Going on."])).await;
+        let root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path(), cwd.path(), "test-model");
+        let mut handle =
+            spawn_saving(agent(&server, cwd.path()), store, Saved::default(), ()).await;
+        let events = prompt(&mut handle, "lock the sessions").await;
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::Plan { steps } if steps.len() == 2)),
+            "{events:?}"
+        );
+        close(handle).await;
+
+        // Resumed, then compacted: the summary carries the plan.
+        let mut handle = resume(&server, root.path(), cwd.path()).await;
+        let events = compact(&mut handle, None).await;
+        assert!(matches!(events[0], Event::Compacted { .. }), "{events:?}");
+        prompt(&mut handle, "go on").await;
+        let sent = requests(&server).await;
+        assert_eq!(
+            sent[3]["messages"][1],
+            summary(&format!("Locking sessions.\n\n{PLAN_TEXT}"))
+        );
+        close(handle).await;
+
+        // Resumed again after the compaction: the saved summary still has it.
+        let (_, saved) = open(root.path(), cwd.path());
+        assert_eq!(
+            serde_json::to_value(&saved.history[0]).unwrap(),
+            summary(&format!("Locking sessions.\n\n{PLAN_TEXT}"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_later_summary_gets_no_old_plan_and_a_finished_plan_is_left_out() {
+        let done = r#"{"steps":[{"step":"read the store","status":"completed"},{"step":"add the lock","status":"completed"}]}"#;
+        let server = MockServer::start().await;
+        respond(&server, tool_calls(&[("c1", "update_plan", PLAN)])).await;
+        respond(&server, reply(&["Started."])).await;
+        respond(&server, reply(&["Locking sessions."])).await;
+        respond(&server, tool_calls(&[("c2", "update_plan", done)])).await;
+        respond(&server, reply(&["Done."])).await;
+        respond(&server, reply(&["Sessions locked."])).await;
+        respond(&server, reply(&["Hi."])).await;
+        let cwd = tempfile::tempdir().unwrap();
+        let mut handle = spawn_started(agent(&server, cwd.path())).await;
+        prompt(&mut handle, "lock the sessions").await;
+        compact(&mut handle, None).await;
+        prompt(&mut handle, "finish it").await;
+
+        compact(&mut handle, None).await;
+        prompt(&mut handle, "hello").await;
+
+        let sent = requests(&server).await;
+        // The second summary request sees the first summary without its plan.
+        assert_eq!(sent[5]["messages"][1], summary("Locking sessions."));
+        // Every step done: the new summary has no plan.
+        assert_eq!(sent[6]["messages"][1], summary("Sessions locked."));
     }
 
     fn open(root: &Path, cwd: &Path) -> (Store, crate::store::Saved) {

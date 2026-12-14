@@ -3,6 +3,7 @@
 mod find;
 mod grep;
 mod list;
+pub(crate) mod plan;
 mod read;
 mod shell;
 mod walk;
@@ -155,6 +156,31 @@ pub(crate) fn schemas() -> Vec<ChatCompletionTools> {
             }),
         ),
         schema(
+            "update_plan",
+            "Keep a plan for work of several steps: send the whole list each time, replacing the last one, \
+             with at most one step in_progress. Update it as steps are done or the plan changes. \
+             Skip it for a quick task. The user sees the plan, and it is kept when the conversation \
+             is compacted.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "steps": {
+                        "type": "array",
+                        "description": "Every step of the plan, in order; an empty list clears the plan",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "step": {"type": "string", "description": "What the step does, in a few words"},
+                                "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]}
+                            },
+                            "required": ["step", "status"]
+                        }
+                    }
+                },
+                "required": ["steps"]
+            }),
+        ),
+        schema(
             "ask_user",
             "Ask the user a question and wait for the answer. Use it only when you can't go on without something only the user knows; ask one short question.",
             json!({
@@ -220,6 +246,8 @@ pub(crate) enum Action {
     CommandOutput { id: u64, from: Option<usize> },
     /// `stop_command`: stop background command `id`.
     StopCommand { id: u64 },
+    /// `update_plan`: the model's whole plan, replacing the last one.
+    Plan(Vec<axon_protocol::Step>),
 }
 
 /// Run a tool call inside `cwd`: what it produced, or an error message for the model.
@@ -238,6 +266,7 @@ pub(crate) fn run(cwd: &Path, name: &str, args: &str) -> Result<Action, String> 
         "edit_file" => write::edit_file(cwd, &args).map(Action::Write),
         "run_command" => shell::run_command(&args).map(Action::Run),
         "ask_user" => ask(&args),
+        "update_plan" => plan::parse(&args).map(Action::Plan),
         "command_output" => command_output(&args),
         "stop_command" => Ok(Action::StopCommand {
             id: optional_usize(&args, "id")?.ok_or("id is required")? as u64,

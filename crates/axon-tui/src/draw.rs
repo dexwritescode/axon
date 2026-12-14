@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use axon_protocol::{Change, Exit, StopReason, ToolResult};
+use axon_protocol::{Change, Exit, StepStatus, StopReason, ToolResult};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Position, Rect},
@@ -79,6 +79,7 @@ fn committed(line: &Committed, width: u16, diff_rows: usize) -> Paragraph<'stati
             );
             return Paragraph::new(Line::from(line).fg(theme::MUTED));
         }
+        Committed::Plan(steps) => return plan(steps),
         Committed::Change(Change::WriteFile {
             path,
             old_text,
@@ -110,6 +111,27 @@ fn committed(line: &Committed, width: u16, diff_rows: usize) -> Paragraph<'stati
         }
     };
     Paragraph::new(labelled(name, color, text)).wrap(Wrap { trim: false })
+}
+
+/// The plan: a heading, then a line per step marked with its status; the
+/// step in progress stands out, finished ones are muted.
+fn plan(steps: &[axon_protocol::Step]) -> Paragraph<'static> {
+    let mut lines = vec![
+        Line::from(match steps.is_empty() {
+            true => "  ◆   plan cleared",
+            false => "  ◆   plan",
+        })
+        .fg(theme::MUTED),
+    ];
+    for step in steps {
+        let (mark, line) = match step.status {
+            StepStatus::Completed => ("☑", Line::default().fg(theme::MUTED)),
+            StepStatus::InProgress => ("◐", Line::default().fg(theme::AGENT).bold()),
+            StepStatus::Pending => ("☐", Line::default()),
+        };
+        lines.push(line.spans(vec![Span::from(format!("{INDENT}{mark} {}", step.step))]));
+    }
+    Paragraph::new(lines).wrap(Wrap { trim: false })
 }
 
 /// `text` with `name` before its first line and continuation lines indented.
@@ -753,6 +775,37 @@ mod tests {
         assert_eq!(
             text(committed(&thought, 80, COMMITTED_DIFF_ROWS), 80),
             ["  ✻   thought · 4.1k chars"]
+        );
+    }
+
+    #[test]
+    fn a_plan_commits_as_a_line_per_step_with_its_status() {
+        use axon_protocol::{Step, StepStatus};
+        let step = |step: &str, status| Step {
+            step: step.into(),
+            status,
+        };
+        let plan = Committed::Plan(vec![
+            step("read the store", StepStatus::Completed),
+            step("add the lock", StepStatus::InProgress),
+            step("test it", StepStatus::Pending),
+        ]);
+
+        assert_eq!(
+            text(committed(&plan, 80, COMMITTED_DIFF_ROWS), 80),
+            [
+                "  ◆   plan",
+                "      ☑ read the store",
+                "      ◐ add the lock",
+                "      ☐ test it"
+            ]
+        );
+        assert_eq!(
+            text(
+                committed(&Committed::Plan(vec![]), 80, COMMITTED_DIFF_ROWS),
+                80
+            ),
+            ["  ◆   plan cleared"]
         );
     }
 

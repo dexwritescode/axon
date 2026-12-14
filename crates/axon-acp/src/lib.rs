@@ -13,15 +13,16 @@ use agent_client_protocol::schema::v1::{
     ElicitationAction, ElicitationContentValue, ElicitationFormMode, ElicitationSchema,
     ElicitationSessionScope, InitializeRequest, InitializeResponse, McpCapabilities,
     McpServer as AcpMcpServer, NewSessionRequest, NewSessionResponse, PermissionOption,
-    PermissionOptionKind, PromptRequest, PromptResponse, RequestPermissionOutcome,
-    RequestPermissionRequest, SessionNotification, SessionUpdate, StopReason as AcpStop,
-    StringPropertySchema, ToolCall, ToolCallContent, ToolCallId, ToolCallStatus, ToolCallUpdate,
-    ToolCallUpdateFields, ToolKind, UnstructuredCommandInput,
+    PermissionOptionKind, Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus, PromptRequest,
+    PromptResponse, RequestPermissionOutcome, RequestPermissionRequest, SessionNotification,
+    SessionUpdate, StopReason as AcpStop, StringPropertySchema, ToolCall, ToolCallContent,
+    ToolCallId, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+    UnstructuredCommandInput,
 };
 use agent_client_protocol::{Agent, Client, ConnectTo, ConnectionTo, Error, Stdio};
 use axon_protocol::{
-    Change, Command, Event, Exit, McpServer, McpTransport, Resume, SessionFactory, StopReason,
-    ToolResult,
+    Change, Command, Event, Exit, McpServer, McpTransport, Resume, SessionFactory, Step,
+    StepStatus, StopReason, ToolResult,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -275,6 +276,7 @@ impl Prompt<'_> {
                     "Context compacted: about {before} → {after} tokens.\n"
                 )))?,
                 Event::TextDelta { text } => self.update(message(text))?,
+                Event::Plan { steps } => self.update(SessionUpdate::Plan(plan(steps)))?,
                 Event::ReasoningDelta { text } => self.update(SessionUpdate::AgentThoughtChunk(
                     ContentChunk::new(text.into()),
                 ))?,
@@ -584,6 +586,22 @@ fn stop_reason(stop: StopReason) -> AcpStop {
         StopReason::MaxTurnRequests => AcpStop::MaxTurnRequests,
         StopReason::MaxTokens => AcpStop::MaxTokens,
     }
+}
+
+/// The model's plan as ACP shows it; Axon's steps have no priority.
+fn plan(steps: Vec<Step>) -> Plan {
+    let entries = steps
+        .into_iter()
+        .map(|step| {
+            let status = match step.status {
+                StepStatus::Pending => PlanEntryStatus::Pending,
+                StepStatus::InProgress => PlanEntryStatus::InProgress,
+                StepStatus::Completed => PlanEntryStatus::Completed,
+            };
+            PlanEntry::new(step.step, PlanEntryPriority::Medium, status)
+        })
+        .collect();
+    Plan::new(entries)
 }
 
 #[cfg(test)]
@@ -1022,6 +1040,43 @@ mod tests {
                 ToolKind::Execute,
                 ToolKind::Other,
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_plan_goes_to_the_client_as_a_plan_update() {
+        let mut test = start(Answer::Allow).await;
+        let pending = test.prompt(&["hi"]);
+        test.core.next().await;
+        let step = |step: &str, status| Step {
+            step: step.into(),
+            status,
+        };
+        test.core
+            .send(Event::Plan {
+                steps: vec![
+                    step("read", StepStatus::Completed),
+                    step("lock", StepStatus::InProgress),
+                    step("test", StepStatus::Pending),
+                ],
+            })
+            .await;
+        test.core
+            .send(Event::TurnEnded {
+                stop: StopReason::EndTurn,
+            })
+            .await;
+        response(pending).await.unwrap();
+
+        let entry =
+            |content: &str, status| PlanEntry::new(content, PlanEntryPriority::Medium, status);
+        assert_eq!(
+            test.updates(),
+            [SessionUpdate::Plan(Plan::new(vec![
+                entry("read", PlanEntryStatus::Completed),
+                entry("lock", PlanEntryStatus::InProgress),
+                entry("test", PlanEntryStatus::Pending),
+            ]))]
         );
     }
 

@@ -128,6 +128,7 @@ pub(crate) fn agent(server: &MockServer, cwd: &Path) -> Agent {
         seen: Default::default(),
         background: Default::default(),
         used: Default::default(),
+        plan: Default::default(),
         keep_exchanges: 1,
         reasoning_history: Default::default(),
         context: Context::fixed(None),

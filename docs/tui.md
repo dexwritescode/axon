@@ -32,6 +32,10 @@ Run `cargo run --bin axon` from the repo's root folder to start the terminal UI.
 
 The model can ask you something mid-turn (its `ask_user` tool). The question shows in the history as `?` and the input takes the answer: type it and press Enter. Whatever you had typed before is put aside and comes back after. Enter on an empty input tells the model you didn't answer; Esc cancels the turn as usual.
 
+## Plan
+
+When the model sets a [plan](plan.md) (its `update_plan` tool), the history shows it instead of the tool call: a line per step, `☑` done, `◐` in progress, `☐` to do. Each update shows the whole plan again.
+
 ## Rejections with a reason
 
 Rejecting a change with N shows the rejected tool as `✗` and puts the reason in the history as your own line, then the turn goes on: the model hears why and can put it right in the same turn. The reason reaches the model as a tool result, which a resumed session doesn't replay, so after resuming the line isn't shown; the model still has it.
