@@ -60,6 +60,12 @@ pub async fn suite(
                 error,
             };
             let line = match run::run(factory, task, &dir, limits).await {
+                // After a run, it would hide that run's result: an error.
+                Ok(Run::Broken) if n > 1 => {
+                    let error = "the check passed before the model ran (a stale build?)";
+                    eprintln!("{name} {n}/{runs}: could not finish: {error}");
+                    serde_json::to_string(&line(None, Some(error.into())))?
+                }
                 Ok(Run::Broken) => {
                     eprintln!("{name}: the check passes before the model runs; skipped");
                     fs::remove_dir_all(&dir)?;
@@ -197,6 +203,30 @@ mod tests {
         assert_eq!(scores[0].passes, None);
         assert!(!out.join("a-1").exists());
         assert_eq!(fs::read_to_string(out.join("results.jsonl")).unwrap(), "");
+    }
+
+    #[tokio::test]
+    async fn a_check_passing_before_a_later_run_fails_that_run_and_keeps_the_first() {
+        let root = tempfile::tempdir().unwrap();
+        let out = out(root.path());
+        let mut task = task(root.path(), "a");
+        // Passes once a fixed copy was checked: like a build left from run 1.
+        let marker = root.path().join("built");
+        let check = format!(
+            "grep -q fixed notes.txt && touch '{0}'; test -f '{0}'",
+            marker.display()
+        );
+        task.spec.check = vec!["sh".into(), "-c".into(), check];
+
+        let scores = suite(&Stub::Fix, &[task], 2, "m", &out, LIMITS)
+            .await
+            .unwrap();
+
+        assert_eq!(scores[0].passes, Some(1));
+        let lines = lines(&out);
+        assert_eq!(lines[0]["pass"], true);
+        let error = lines[1]["error"].as_str().unwrap();
+        assert!(error.contains("before the model ran"), "{error}");
     }
 
     #[test]

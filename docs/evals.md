@@ -49,4 +49,4 @@ Each run leaves its `work/` folder, `diff.patch` and `check.txt` in `evals/runs/
 
 A line counts the run's model requests (`requests`, compaction's summary requests and cancelled ones included) and adds up the token counts the server reported for them: `prompt_tokens`, `completion_tokens`, and, when the server gives them, `reasoning_tokens` (part of the completion) and `cached_tokens` (part of the prompt). A count no reply reported is left out rather than written as 0. Every request sends the whole history, so `prompt_tokens` counts it again each time.
 
-The runs share one cargo build folder, `<out>/target`, which is deleted at the end or on Ctrl+C. `CARGO_TARGET_DIR` must be unset.
+The runs share one cargo build folder, `<out>/target`, which is deleted at the end or on Ctrl+C. `CARGO_TARGET_DIR` must be unset. Each run's copy of the task gets its files modified at copy time, so cargo rebuilds it instead of taking an earlier run's fixed build. A check that passes before the model has run is a broken task when it happens on run 1 (the task is skipped); on a later run it is recorded as a run that could not finish, and the earlier runs keep their results.
