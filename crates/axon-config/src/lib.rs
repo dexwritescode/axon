@@ -276,20 +276,13 @@ fn model(lookup: impl Fn(&str) -> Option<String>) -> Result<ModelConfig, ConfigE
             format!("not a whole number: {keep}"),
         )
     })?;
-    let requests = var("AXON_MAX_TURN_REQUESTS", "50");
-    let max_turn_requests = requests.parse().map_err(|_| {
+    let requests = var("AXON_MAX_TURN_REQUESTS", "0");
+    let max_turn_requests: usize = requests.parse().map_err(|_| {
         invalid(
             "AXON_MAX_TURN_REQUESTS",
             format!("not a whole number: {requests}"),
         )
     })?;
-    // A turn with no request in it could never reach a reply.
-    if max_turn_requests == 0 {
-        return Err(invalid(
-            "AXON_MAX_TURN_REQUESTS",
-            "must be at least 1: 0".to_string(),
-        ));
-    }
     Ok(ModelConfig {
         backend,
         base_url: var("OPENAI_BASE_URL", "http://localhost:1234/v1"),
@@ -302,7 +295,8 @@ fn model(lookup: impl Fn(&str) -> Option<String>) -> Result<ModelConfig, ConfigE
         // 0 means no limit.
         request_timeout: (timeout > 0).then(|| Duration::from_secs(timeout)),
         compact_keep_exchanges,
-        max_turn_requests,
+        // 0 means no limit.
+        max_turn_requests: (max_turn_requests > 0).then_some(max_turn_requests),
     })
 }
 
@@ -551,7 +545,7 @@ mod tests {
         assert_eq!(config.reasoning_history, ReasoningHistory::Turn);
         assert_eq!(config.request_timeout, Some(Duration::from_secs(300)));
         assert_eq!(config.compact_keep_exchanges, 1);
-        assert_eq!(config.max_turn_requests, 50);
+        assert_eq!(config.max_turn_requests, None);
     }
 
     #[test]
@@ -586,7 +580,7 @@ mod tests {
         assert_eq!(config.reasoning_history, ReasoningHistory::All);
         assert_eq!(config.request_timeout, Some(Duration::from_secs(60)));
         assert_eq!(config.compact_keep_exchanges, 3);
-        assert_eq!(config.max_turn_requests, 7);
+        assert_eq!(config.max_turn_requests, Some(7));
     }
 
     #[test]
@@ -643,20 +637,17 @@ mod tests {
     }
 
     #[test]
-    fn a_zero_or_bad_number_of_turn_requests_is_an_error() {
+    fn zero_turn_requests_means_no_limit_and_a_bad_number_is_an_error() {
         let requests = |value: &'static str| {
             model(move |name| (name == "AXON_MAX_TURN_REQUESTS").then(|| value.into()))
         };
 
-        assert_eq!(
-            requests("0").unwrap_err().to_string(),
-            "AXON_MAX_TURN_REQUESTS: must be at least 1: 0"
-        );
+        assert_eq!(requests("0").unwrap().max_turn_requests, None);
         assert_eq!(
             requests("lots").unwrap_err().to_string(),
             "AXON_MAX_TURN_REQUESTS: not a whole number: lots"
         );
-        assert_eq!(requests("1").unwrap().max_turn_requests, 1);
+        assert_eq!(requests("1").unwrap().max_turn_requests, Some(1));
     }
 
     #[test]

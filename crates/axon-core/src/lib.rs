@@ -271,7 +271,7 @@ mod tests {
     async fn a_prompt_stops_after_the_configured_number_of_model_requests() {
         let server = MockServer::start().await;
         let mut model = config(api_url(&server));
-        model.max_turn_requests = 2;
+        model.max_turn_requests = Some(2);
         let root = tempfile::tempdir().unwrap();
         let factory = CoreFactory::new(
             model,

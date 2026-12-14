@@ -29,7 +29,7 @@ pub(crate) fn config(base_url: String) -> ModelConfig {
         reasoning_history: Default::default(),
         request_timeout: None,
         compact_keep_exchanges: 1,
-        max_turn_requests: 50,
+        max_turn_requests: None,
     }
 }
 
@@ -123,7 +123,7 @@ pub(crate) fn agent(server: &MockServer, cwd: &Path) -> Agent {
         tools: crate::tools::schemas(),
         mcp: Default::default(),
         cwd,
-        max_requests: 25,
+        max_requests: Some(25),
         request_pause: RequestPause::Fixed(Duration::ZERO),
         seen: Default::default(),
         background: Default::default(),

@@ -66,8 +66,9 @@ pub struct ModelConfig {
     /// Exchanges at the end of the history that compaction keeps word for
     /// word; at most, see `docs/compaction.md`.
     pub compact_keep_exchanges: usize,
-    /// Model requests one prompt may make before the turn stops.
-    pub max_turn_requests: usize,
+    /// Model requests one prompt may make before the turn stops; `None`
+    /// means no limit.
+    pub max_turn_requests: Option<usize>,
 }
 
 impl fmt::Debug for ModelConfig {
