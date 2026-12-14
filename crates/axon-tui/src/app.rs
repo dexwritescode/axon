@@ -641,6 +641,8 @@ impl App {
             Event::Plan { steps } => vec![Committed::Plan(steps)],
             // Not shown yet (todo); the model still hears of it with the next prompt.
             Event::CommandFinished { .. } => Vec::new(),
+            // Kept in the session for measuring; not shown.
+            Event::Usage(_) => Vec::new(),
             Event::History { items } => items
                 .into_iter()
                 .flat_map(|item| match item {

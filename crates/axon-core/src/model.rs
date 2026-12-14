@@ -100,9 +100,8 @@ pub(crate) enum Delta {
     Truncated,
     /// The request ran past the time limit, given, and was dropped; last.
     TimedOut(Duration),
-    /// The request's size in tokens, the prompt and the reply; last, from
-    /// servers that report it.
-    Usage(u64),
+    /// The request's token counts; last, from servers that report them.
+    Usage(axon_protocol::Usage),
 }
 
 /// A complete tool call. `args` is the JSON text as the model sent it.
@@ -255,7 +254,7 @@ impl ModelClient {
                             .chain(calls.into_iter().map(Delta::ToolCall))
                             .chain(truncated.then_some(Delta::Truncated))
                     })
-                    .chain(usage.map(|usage| Delta::Usage(usage.total())))
+                    .chain(usage.map(|usage| Delta::Usage(usage.into())))
                     .map(Ok)
                     .collect(),
             };
@@ -296,18 +295,41 @@ struct Chunk {
     usage: Option<Usage>,
 }
 
-/// Missing counts read as 0, so an odd `usage` doesn't fail the reply.
+/// The counts a server reports; missing ones stay `None`.
 #[derive(Deserialize)]
 struct Usage {
     #[serde(default)]
-    prompt_tokens: u64,
+    prompt_tokens: Option<u64>,
     #[serde(default)]
-    completion_tokens: u64,
+    completion_tokens: Option<u64>,
+    #[serde(default)]
+    prompt_tokens_details: Option<PromptDetails>,
+    #[serde(default)]
+    completion_tokens_details: Option<CompletionDetails>,
 }
 
-impl Usage {
-    fn total(&self) -> u64 {
-        self.prompt_tokens + self.completion_tokens
+#[derive(Deserialize)]
+struct PromptDetails {
+    #[serde(default)]
+    cached_tokens: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct CompletionDetails {
+    #[serde(default)]
+    reasoning_tokens: Option<u64>,
+}
+
+impl From<Usage> for axon_protocol::Usage {
+    fn from(usage: Usage) -> Self {
+        Self {
+            prompt_tokens: usage.prompt_tokens,
+            completion_tokens: usage.completion_tokens,
+            reasoning_tokens: usage
+                .completion_tokens_details
+                .and_then(|d| d.reasoning_tokens),
+            cached_tokens: usage.prompt_tokens_details.and_then(|d| d.cached_tokens),
+        }
     }
 }
 
@@ -381,7 +403,13 @@ mod tests {
                 }
                 Delta::Truncated => texts.push("<truncated>".into()),
                 Delta::TimedOut(limit) => texts.push(format!("<timed out {limit:?}>")),
-                Delta::Usage(tokens) => texts.push(format!("<usage {tokens}>")),
+                Delta::Usage(usage) => texts.push(format!(
+                    "<usage {:?} {:?} {:?} {:?}>",
+                    usage.prompt_tokens,
+                    usage.completion_tokens,
+                    usage.reasoning_tokens,
+                    usage.cached_tokens
+                )),
             }
         }
         Ok((texts, calls.finish()))
@@ -460,10 +488,36 @@ mod tests {
         ];
         let (server, client) = client_for(sse(&chunks)).await;
 
-        assert_eq!(collect(&client).await.unwrap().0, ["Hi", "<usage 25>"]);
+        assert_eq!(
+            collect(&client).await.unwrap().0,
+            ["Hi", "<usage Some(15) Some(10) None None>"]
+        );
         let sent = server.received_requests().await.unwrap();
         let body = sent[0].body_json::<serde_json::Value>().unwrap();
         assert_eq!(body["stream_options"], json!({"include_usage": true}));
+    }
+
+    #[tokio::test]
+    async fn reasoning_and_cached_tokens_are_read_from_the_details() {
+        let usage = json!({
+            "id": "c", "object": "chat.completion.chunk", "created": 0, "model": "m",
+            "choices": [],
+            "usage": {
+                "prompt_tokens": 1200, "completion_tokens": 300, "total_tokens": 1500,
+                "prompt_tokens_details": {"cached_tokens": 1000},
+                "completion_tokens_details": {"reasoning_tokens": 250}
+            }
+        });
+        let chunks = [
+            chunk(json!({"content": "Hi"}), Some("stop")),
+            usage.to_string(),
+        ];
+        let (_server, client) = client_for(sse(&chunks)).await;
+
+        assert_eq!(
+            collect(&client).await.unwrap().0,
+            ["Hi", "<usage Some(1200) Some(300) Some(250) Some(1000)>"]
+        );
     }
 
     #[tokio::test]

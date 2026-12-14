@@ -10,7 +10,7 @@ use async_openai::types::chat::{
     ChatCompletionRequestMessage, ChatCompletionRequestSystemMessage,
     ChatCompletionRequestUserMessage, ChatCompletionRequestUserMessageContent,
 };
-use axon_protocol::{Event, StepStatus};
+use axon_protocol::{Event, StepStatus, Usage};
 use futures::StreamExt;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -337,7 +337,7 @@ impl Agent {
         let summary = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Ok(None),
-            summary = self.summarize(&input, plan.focus) => summary,
+            summary = self.summarize(&input, plan.focus, events) => summary,
         };
         let summary = match summary {
             Ok(summary) => summary,
@@ -369,8 +369,14 @@ impl Agent {
     }
 
     /// The model's summary of `past`, paying particular attention to
-    /// `focus` if given.
-    async fn summarize(&self, past: &[Message], focus: Option<&str>) -> Result<String> {
+    /// `focus` if given. Its token counts go to the frontend like a turn's,
+    /// whether or not the summary came out.
+    async fn summarize(
+        &self,
+        past: &[Message],
+        focus: Option<&str>,
+        events: &mpsc::Sender<Event>,
+    ) -> Result<String> {
         let instruction = match focus {
             Some(focus) => format!("{INSTRUCTION} Pay particular attention to: {focus}"),
             None => INSTRUCTION.to_string(),
@@ -385,19 +391,27 @@ impl Agent {
                 .collect();
         let mut stream = pin!(self.client.stream_chat(messages, Vec::new()).await?);
         let mut summary = String::new();
-        while let Some(delta) = stream.next().await {
-            match delta? {
-                Delta::Text(text) => summary.push_str(&text),
-                Delta::Truncated => bail!("the summary was cut off at the token limit"),
-                Delta::TimedOut(limit) => {
-                    bail!(
-                        "the summary took over {} s (AXON_REQUEST_TIMEOUT_SECS)",
-                        limit.as_secs()
-                    )
+        let mut usage = Usage::default();
+        let streamed: Result<()> = async {
+            while let Some(delta) = stream.next().await {
+                match delta? {
+                    Delta::Text(text) => summary.push_str(&text),
+                    Delta::Usage(counts) => usage = counts,
+                    Delta::Truncated => bail!("the summary was cut off at the token limit"),
+                    Delta::TimedOut(limit) => {
+                        bail!(
+                            "the summary took over {} s (AXON_REQUEST_TIMEOUT_SECS)",
+                            limit.as_secs()
+                        )
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
+            Ok(())
         }
+        .await;
+        events.send(Event::Usage(usage)).await?;
+        streamed?;
         let summary = summary.trim();
         if summary.is_empty() {
             bail!("the summary was empty");

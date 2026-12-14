@@ -13,7 +13,7 @@ use async_openai::types::chat::{
     ChatCompletionRequestToolMessageArgs, ChatCompletionRequestUserMessage, ChatCompletionTools,
     FunctionCall,
 };
-use axon_protocol::{Change, Event, Exit, Step, StopReason, ToolResult};
+use axon_protocol::{Change, Event, Exit, Step, StopReason, ToolResult, Usage};
 use futures::StreamExt;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -339,6 +339,9 @@ impl Agent {
         let stream = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
+                // The request may have gone, so it's counted, its counts
+                // unknown.
+                events.send(Event::Usage(Usage::default())).await?;
                 reply.cancelled = true;
                 return Ok(reply);
             }
@@ -346,10 +349,16 @@ impl Agent {
         };
         let mut stream = pin!(stream);
         let mut calls = ToolCalls::default();
+        // Sent after every reply, even with nothing reported, so each
+        // request is counted.
+        let mut usage = Usage::default();
         loop {
             let delta = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
+                    // The request went, so it's counted; its counts come
+                    // last, and so are unknown.
+                    events.send(Event::Usage(usage)).await?;
                     reply.cancelled = true;
                     return Ok(reply);
                 }
@@ -377,7 +386,10 @@ impl Agent {
                 }
                 Delta::Truncated => reply.truncated = true,
                 Delta::TimedOut(limit) => reply.timed_out = Some(limit),
-                Delta::Usage(tokens) => {
+                Delta::Usage(counts) => {
+                    usage = counts;
+                    let tokens =
+                        counts.prompt_tokens.unwrap_or(0) + counts.completion_tokens.unwrap_or(0);
                     // The reasoning sent, and the reply's, estimated on the
                     // low side (4 bytes a token), so the size left reads high.
                     let reasoning = thought + reply.reasoning.len() as u64 / 4;
@@ -389,6 +401,7 @@ impl Agent {
                 }
             }
         }
+        events.send(Event::Usage(usage)).await?;
         reply.calls = calls.finish();
         Ok(reply)
     }
@@ -1482,6 +1495,9 @@ mod tests {
         let (stop, seen, history) = cancel_after_first_event(&agent(&server, dir.path())).await;
 
         assert_eq!(stop, StopReason::Cancelled);
+        // The cancelled request is still counted, with no counts.
+        let (usage, seen) = seen.split_last().unwrap();
+        assert_eq!(usage, &Event::Usage(Usage::default()));
         let shown: String = seen
             .iter()
             .map(|event| match event {

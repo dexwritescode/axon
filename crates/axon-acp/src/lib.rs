@@ -343,6 +343,7 @@ impl Prompt<'_> {
                 | Event::Compacted { .. }
                 | Event::History { .. }
                 | Event::ToolCallStreaming { .. }
+                | Event::Usage(_)
                 | Event::Paused { .. } => {}
             }
         }
