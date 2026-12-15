@@ -9,12 +9,13 @@ mod task;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use axon_config::Config;
 use axon_core::CoreFactory;
 
-const USAGE: &str = "usage: axon-eval <tasks> <out> [--runs N]";
+const USAGE: &str = "usage: axon-eval <tasks> <out> [--runs N] [--turn-minutes N]";
 
 /// What the command line asks for.
 #[derive(Debug, PartialEq)]
@@ -23,6 +24,8 @@ struct Cli {
     /// Created by the run; must not exist yet.
     out: PathBuf,
     runs: usize,
+    /// How long a model's turn may take before it is cancelled.
+    turn: Duration,
 }
 
 #[tokio::main]
@@ -49,7 +52,10 @@ async fn main() -> Result<()> {
         out.join("sessions"),
     );
     let scores = tokio::select! {
-        scores = suite::suite(&factory, &tasks, cli.runs, &model, &out, run::LIMITS) => scores,
+        scores = suite::suite(&factory, &tasks, cli.runs, &model, &out, run::Limits {
+            turn: cli.turn,
+            ..run::LIMITS
+        }) => scores,
         _ = tokio::signal::ctrl_c() => Err(anyhow!("interrupted")),
     };
     let unshared = unshare_build(&out);
@@ -83,19 +89,31 @@ fn unshare_build(out: &Path) -> Result<()> {
 
 fn cli(args: &[String]) -> Result<Cli> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let (tasks, out, runs) = match args[..] {
-        [tasks, out] => (tasks, out, "1"),
-        [tasks, out, "--runs", runs] => (tasks, out, runs),
-        _ => bail!(USAGE),
+    let [tasks, out, ref flags @ ..] = args[..] else {
+        bail!(USAGE)
     };
-    let runs = match runs.parse() {
-        Ok(0) | Err(_) => bail!("--runs: not a whole number above 0: {runs}"),
-        Ok(runs) => runs,
-    };
+    let mut runs = 1;
+    let mut turn = run::LIMITS.turn;
+    let mut flags = flags.iter();
+    while let Some(&flag) = flags.next() {
+        let Some(&value) = flags.next() else {
+            bail!(USAGE)
+        };
+        let n = match value.parse() {
+            Ok(0) | Err(_) => bail!("{flag}: not a whole number above 0: {value}"),
+            Ok(n) => n,
+        };
+        match flag {
+            "--runs" => runs = n,
+            "--turn-minutes" => turn = Duration::from_secs(60 * n as u64),
+            _ => bail!(USAGE),
+        }
+    }
     Ok(Cli {
         tasks: tasks.into(),
         out: out.into(),
         runs,
+        turn,
     })
 }
 
@@ -123,17 +141,31 @@ mod tests {
     }
 
     #[test]
-    fn the_command_line_names_the_tasks_the_output_and_the_runs() {
+    fn the_command_line_names_the_tasks_the_output_the_runs_and_the_turn_limit() {
         let cli = |line| super::cli(&args(line));
-        let expected = |runs| Cli {
+        let expected = |runs, minutes: u64| Cli {
             tasks: "t".into(),
             out: "o".into(),
             runs,
+            turn: Duration::from_secs(60 * minutes),
         };
 
-        assert_eq!(cli("t o").unwrap(), expected(1));
-        assert_eq!(cli("t o --runs 3").unwrap(), expected(3));
+        assert_eq!(cli("t o").unwrap(), expected(1, 30));
+        assert_eq!(cli("t o --runs 3").unwrap(), expected(3, 30));
+        assert_eq!(cli("t o --turn-minutes 60").unwrap(), expected(1, 60));
+        assert_eq!(
+            cli("t o --turn-minutes 90 --runs 2").unwrap(),
+            expected(2, 90)
+        );
         assert_eq!(cli("t").unwrap_err().to_string(), USAGE);
+        assert_eq!(cli("t o --runs").unwrap_err().to_string(), USAGE);
+        assert_eq!(cli("t o --minutes 5").unwrap_err().to_string(), USAGE);
+        assert!(
+            cli("t o --turn-minutes 0")
+                .unwrap_err()
+                .to_string()
+                .contains("--turn-minutes")
+        );
         assert!(
             cli("t o --runs 0")
                 .unwrap_err()
