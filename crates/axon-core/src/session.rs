@@ -136,11 +136,15 @@ async fn run(
                 let stop = match result {
                     Ok(stop) => stop,
                     Err(e) => {
-                        // The prompt's message goes, and with it the notices:
-                        // keep them for the next prompt.
-                        history.truncate(before);
-                        agent.forget_past(before);
-                        notices = told;
+                        // What the turn did stays. With no reply at all, the
+                        // prompt's message goes, so two user messages never
+                        // follow each other, and with it the notices: keep
+                        // them for the next prompt.
+                        if history.len() == before + 1 {
+                            history.truncate(before);
+                            agent.forget_past(before);
+                            notices = told;
+                        }
                         ending.push(Event::Error {
                             message: format!("{e:#}"),
                         });
@@ -1593,6 +1597,31 @@ mod tests {
                 {"role": "user", "content": "more"}
             ])
         );
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_fails_midway_is_saved_with_what_it_did() {
+        let server = MockServer::start().await;
+        respond(&server, tool_calls(&[("c1", "list_dir", "{}")])).await;
+        respond(&server, client_error()).await;
+        respond(&server, reply(&["ok"])).await;
+        let root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path(), cwd.path(), "test-model");
+        let mut handle =
+            spawn_saving(agent(&server, cwd.path()), store, Default::default(), ()).await;
+        prompt(&mut handle, "look").await;
+        drop(handle.commands);
+        while handle.events.recv().await.is_some() {}
+
+        let mut handle = resume(&server, root.path(), cwd.path()).await;
+        prompt(&mut handle, "go on").await;
+
+        let sent = sent_messages(&server).await;
+        let mut expected = sent[1].as_array().unwrap().clone();
+        assert_eq!(expected.len(), 3, "the prompt, the call and its result");
+        expected.push(json!({"role": "user", "content": "go on"}));
+        assert_eq!(sent[2], serde_json::Value::Array(expected));
     }
 
     #[tokio::test]

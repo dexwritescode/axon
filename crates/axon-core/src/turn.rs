@@ -24,7 +24,7 @@ use crate::compact::{self, Summary};
 use crate::context::Context;
 use crate::mcp::Mcp;
 use crate::message::Message;
-use crate::model::{Delta, ModelClient, RequestPause, ToolCall, ToolCalls};
+use crate::model::{Delta, ModelClient, RequestPause, ServerError, ToolCall, ToolCalls};
 use crate::tools::{self, Action, Printed, Seen};
 
 const CANCELLED: &str = "cancelled by user";
@@ -51,6 +51,14 @@ pub(crate) enum UserReply {
 }
 
 /// What a turn needs besides the history.
+/// The waits before retrying a request refused for a passing reason, such
+/// as a rate limit: about a minute in all before the turn gives up.
+pub(crate) const RETRY_WAITS: [Duration; 3] = [
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+    Duration::from_secs(45),
+];
+
 pub(crate) struct Agent {
     pub(crate) client: ModelClient,
     /// Canonical; tools can't reach outside it.
@@ -66,6 +74,9 @@ pub(crate) struct Agent {
     pub(crate) max_requests: Option<usize>,
     /// Wait between a turn's model requests.
     pub(crate) request_pause: RequestPause,
+    /// The waits before each retry of a request refused for a passing
+    /// reason; none, and the refusal ends the turn.
+    pub(crate) retry_waits: &'static [Duration],
     /// Each file's content hash as the model last read or wrote it.
     pub(crate) seen: Mutex<HashMap<PathBuf, u64>>,
     /// Commands started in the background, running on across turns.
@@ -336,16 +347,38 @@ impl Agent {
         cancel: &CancellationToken,
     ) -> Result<Reply> {
         let mut reply = Reply::default();
-        let stream = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
-                // The request may have gone, so it's counted, its counts
-                // unknown.
-                events.send(Event::Usage(Usage::default())).await?;
+        let mut waits = self.retry_waits.iter();
+        let stream = loop {
+            let sent = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    // The request may have gone, so it's counted, its counts
+                    // unknown.
+                    events.send(Event::Usage(Usage::default())).await?;
+                    reply.cancelled = true;
+                    return Ok(reply);
+                }
+                sent = self.client.stream_chat(messages.clone(), self.tools.clone()) => sent,
+            };
+            let passing = sent
+                .as_ref()
+                .err()
+                .and_then(|e| e.downcast_ref::<ServerError>())
+                .is_some_and(|e| e.passing);
+            if !passing {
+                break sent?;
+            }
+            let Some(&wait) = waits.next() else {
+                let tries = self.retry_waits.len() + 1;
+                return Err(sent
+                    .err()
+                    .expect("refused")
+                    .context(format!("refused {tries} times")));
+            };
+            if !self.pause(wait, events, cancel).await? {
                 reply.cancelled = true;
                 return Ok(reply);
             }
-            stream = self.client.stream_chat(messages, self.tools.clone()) => stream?,
         };
         let mut stream = pin!(stream);
         let mut calls = ToolCalls::default();
@@ -758,7 +791,7 @@ mod tests {
     use std::time::Duration;
     use tempfile::TempDir;
     use tokio::sync::mpsc;
-    use wiremock::MockServer;
+    use wiremock::{MockServer, ResponseTemplate};
 
     /// A reply that thinks `reasoning`, then lists `.` if `list`, or else
     /// says "ok"; with `tokens`, the server measures the request at that.
@@ -1427,9 +1460,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_turn_leaves_no_partial_messages_in_history() {
+    async fn a_failed_turn_keeps_what_it_did_but_not_a_prompt_that_got_no_reply() {
         let (server, _dir, mut handle) = session_with_notes(25).await;
         respond(&server, tool_calls(&[("c", "list_dir", "{}")])).await;
+        respond(&server, client_error()).await;
         respond(&server, client_error()).await;
         respond(&server, reply(&["ok"])).await;
 
@@ -1437,11 +1471,89 @@ mod tests {
         assert!(matches!(events[2], Event::Error { .. }), "{events:?}");
         assert_eq!(events[3..], [end(StopReason::EndTurn)]);
         prompt(&mut handle, "second").await;
+        prompt(&mut handle, "third").await;
+
+        let sent = sent_messages(&server).await;
+        let did = sent[1].as_array().unwrap();
+        assert_eq!(did.len(), 3, "the prompt, the call and its result: {did:?}");
+        let then = |text: &str| {
+            let mut messages = did.clone();
+            messages.push(json!({"role": "user", "content": text}));
+            serde_json::Value::Array(messages)
+        };
+        assert_eq!(sent[2], then("second"));
+        // "second" got no reply, so it went.
+        assert_eq!(sent[3], then("third"));
+    }
+
+    const SHORT: Duration = Duration::from_millis(10);
+
+    /// OpenRouter's refusal when the provider behind it is rate-limited:
+    /// its `code` is a number, which isn't OpenAI's shape.
+    fn rate_limited() -> ResponseTemplate {
+        ResponseTemplate::new(429).set_body_json(json!({"error": {
+            "message": "Provider returned error",
+            "code": 429,
+            "metadata": {"raw": "rate-limited upstream"}
+        }}))
+    }
+
+    #[tokio::test]
+    async fn a_request_refused_for_a_passing_reason_is_sent_again_after_a_wait() {
+        let server = MockServer::start().await;
+        let dir = TempDir::new().unwrap();
+        // async-openai retries a 5xx three times itself, quickly; then the
+        // turn waits. It doesn't retry OpenRouter's 429, whose body it can't
+        // read.
+        for _ in 0..4 {
+            respond(&server, ResponseTemplate::new(503)).await;
+        }
+        respond(&server, rate_limited()).await;
+        respond(&server, reply(&["ok"])).await;
+        let mut handle = spawn_started(Agent {
+            retry_waits: &[SHORT, SHORT],
+            ..agent(&server, dir.path())
+        })
+        .await;
+        assert_eq!(
+            prompt(&mut handle, "hi").await,
+            [
+                Event::Paused { secs: 1 },
+                Event::Paused { secs: 1 },
+                delta("ok"),
+                end(StopReason::EndTurn)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lasting_refusal_ends_the_turn_saying_why_and_others_are_not_retried() {
+        let server = MockServer::start().await;
+        let dir = TempDir::new().unwrap();
+        for _ in 0..2 {
+            respond(&server, rate_limited()).await;
+        }
+        respond(&server, client_error()).await;
+        let mut handle = spawn_started(Agent {
+            retry_waits: &[SHORT],
+            ..agent(&server, dir.path())
+        })
+        .await;
 
         assert_eq!(
-            sent_messages(&server).await[2],
-            json!([{"role": "user", "content": "second"}])
+            prompt(&mut handle, "hi").await,
+            [
+                Event::Paused { secs: 1 },
+                Event::Error {
+                    message: "refused 2 times: server error: Provider returned error: \
+                              rate-limited upstream"
+                        .into()
+                },
+                end(StopReason::EndTurn)
+            ]
         );
+        let events = prompt(&mut handle, "again").await;
+        assert!(matches!(events[..], [Event::Error { .. }, _]), "{events:?}");
     }
 
     /// Run a turn directly with a one-slot event channel, cancelling as soon

@@ -36,6 +36,12 @@ By default only the current turn's goes back: what the model thought since your 
 
 When a request wouldn't fit in the context with all of its reasoning, the oldest is left out first. Compaction only sums up what came before the turn, so this is what keeps a long turn going.
 
+### Failed requests
+
+A request the server refuses for a passing reason, a rate limit (429) or a server error (5xx), is sent again after 5, 15 and 45 seconds, shown as a pause; Esc stops the wait. A 5xx, or a 429 in OpenAI's shape, is first retried a few times within a second by the client library. If it still fails, or fails for another reason, the turn ends with the server's message (for OpenRouter, with what the provider behind it said).
+
+What the turn did up to then stays in the conversation and the saved session, so the next prompt, or `--continue`, goes on from there. Only a prompt that got no reply at all is dropped.
+
 ## Pausing between requests
 
 A turn can make many model requests in a row. To let the machine cool between them, set a pause.

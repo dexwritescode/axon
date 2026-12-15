@@ -226,9 +226,9 @@ impl ModelClient {
         let chat = self.inner.chat();
         let sending = chat.create_stream_byot::<_, Chunk>(request);
         let stream = match deadline {
-            None => sending.await?,
+            None => sending.await.map_err(server_error)?,
             Some((at, limit)) => match tokio::time::timeout_at(at, sending).await {
-                Ok(stream) => stream?,
+                Ok(stream) => stream.map_err(server_error)?,
                 Err(_) => return Ok(stream::iter([Ok(Delta::TimedOut(limit))]).boxed()),
             },
         };
@@ -350,16 +350,62 @@ struct ChunkDelta {
     tool_calls: Option<Vec<ChatCompletionMessageToolCallChunk>>,
 }
 
-/// A server that fails mid-stream sends an error object where a chunk should
-/// be; report its message rather than the failed chunk parse.
-fn server_error(error: OpenAIError) -> anyhow::Error {
-    if let OpenAIError::JSONDeserialize(_, body) = &error
-        && let Ok(json) = serde_json::from_str::<serde_json::Value>(body)
-        && let Some(message) = json["error"]["message"].as_str().or(json["error"].as_str())
-    {
-        return anyhow::anyhow!("server error: {message}");
+/// A request the server refused, or a reply it broke off.
+#[derive(Debug)]
+pub(crate) struct ServerError {
+    message: String,
+    /// Refused for a reason that passes (rate-limited, busy, down for a
+    /// moment): the same request may work a little later.
+    pub(crate) passing: bool,
+}
+
+impl std::fmt::Display for ServerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
     }
-    error.into()
+}
+
+impl std::error::Error for ServerError {}
+
+/// HTTP 429 (too many requests) or a server error.
+fn passing_code(code: u64) -> bool {
+    code == 429 || (500..600).contains(&code)
+}
+
+/// A server error, saying whether it passes. An error object that isn't
+/// OpenAI's shape, from a server that fails mid-stream or one whose error
+/// `code` is a number (OpenRouter), fails to parse: report its message, and
+/// OpenRouter's `metadata.raw`, which says what the provider behind it said,
+/// rather than the failed parse.
+fn server_error(error: OpenAIError) -> anyhow::Error {
+    let (message, passing) = match &error {
+        OpenAIError::ApiError(response) => (
+            error.to_string(),
+            passing_code(response.status_code.as_u16().into()),
+        ),
+        OpenAIError::JSONDeserialize(_, body) => {
+            let Ok(json) = serde_json::from_str::<serde_json::Value>(body) else {
+                return error.into();
+            };
+            let object = &json["error"];
+            let Some(message) = object["message"].as_str().or(object.as_str()) else {
+                return error.into();
+            };
+            let message = match object["metadata"]["raw"].as_str() {
+                Some(raw) if raw != message => format!("{message}: {raw}"),
+                _ => message.to_string(),
+            };
+            let code = object["code"]
+                .as_u64()
+                .or_else(|| object["code"].as_str()?.parse().ok());
+            (
+                format!("server error: {message}"),
+                code.is_some_and(passing_code),
+            )
+        }
+        _ => return error.into(),
+    };
+    ServerError { message, passing }.into()
 }
 
 #[cfg(test)]
