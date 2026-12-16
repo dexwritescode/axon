@@ -165,6 +165,7 @@ impl SessionFactory for CoreFactory {
                 cwd,
                 max_requests: self.config.max_turn_requests,
                 request_pause: self.config.request_pause,
+                retry_waits: &turn::RETRY_WAITS,
                 seen: Default::default(),
                 background: Default::default(),
                 used: Default::default(),
