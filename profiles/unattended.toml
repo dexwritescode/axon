@@ -1,0 +1,35 @@
+# For runs nobody watches: axon-eval, and the terminal UI left to work in
+# a repository you can reset. Everything runs without asking except what
+# these rules refuse. A guard against mistakes, not a sandbox: a script the
+# model writes, or `python3 -c`, can still do any of this.
+#
+#   AXON_PROFILE=profiles/unattended.toml axon
+
+[permissions]
+mode = "auto"
+deny = [
+  # Nothing leaves the machine.
+  "run_command(git push *)",
+  "run_command(gh *)",
+  "run_command(curl *)",
+  "run_command(wget *)",
+  "run_command(ssh *)",
+  "run_command(scp *)",
+  "run_command(rsync *)",
+  # Nothing changes the system.
+  "run_command(sudo *)",
+  "run_command(brew *)",
+  "run_command(cargo install *)",
+  "run_command(cargo publish *)",
+  "run_command(pip install *)",
+  "run_command(pip3 install *)",
+  "run_command(npm install -g *)",
+  # Commands that hide what they run from the rules above.
+  "run_command(sh -c*)",
+  "run_command(sh -lc*)",
+  "run_command(bash -c*)",
+  "run_command(bash -lc*)",
+  "run_command(zsh -c*)",
+  "run_command(zsh -lc*)",
+  "run_command(eval *)",
+]
