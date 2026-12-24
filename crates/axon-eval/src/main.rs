@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use axon_config::Config;
-use axon_core::CoreFactory;
+use axon_core::{AgentConfig, CoreFactory};
 
 const USAGE: &str = "usage: axon-eval <tasks> <out> [--runs N]";
 
@@ -41,10 +41,15 @@ async fn main() -> Result<()> {
     let out = cli.out.canonicalize()?;
     share_build(&out)?;
     let model = config.model.model.clone();
-    // Only the profile's servers, so results don't depend on the machine.
+    // Only the profile's servers and no user instructions, so results don't
+    // depend on the machine.
+    let agent = AgentConfig {
+        user_instructions: None,
+        ..config.agent
+    };
     let factory = CoreFactory::new(
         config.model,
-        config.agent,
+        agent,
         Box::new(config.mcp.only_profile()),
         out.join("sessions"),
     );

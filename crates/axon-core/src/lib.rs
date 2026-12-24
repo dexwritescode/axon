@@ -45,6 +45,9 @@ pub struct AgentConfig {
     pub system_prompt: Option<String>,
     /// The built-in tools offered to the model, by name; None offers all.
     pub tools: Option<Vec<String>>,
+    /// The user's own instructions, `~/.axon/AGENTS.md`, added after the
+    /// system prompt and before the project's; None adds none.
+    pub user_instructions: Option<PathBuf>,
 }
 
 /// Where a configured MCP server comes from. Of servers with the same name
@@ -139,9 +142,9 @@ impl SessionFactory for CoreFactory {
             .system_prompt
             .clone()
             .unwrap_or_else(|| prompt::system(&cwd));
-        let system = prompt::with_instructions(system, &cwd).map_err(|e| {
-            SessionError::Start(format!("{}: {e}", cwd.join(prompt::INSTRUCTIONS).display()))
-        })?;
+        let system =
+            prompt::with_instructions(system, self.agent.user_instructions.as_deref(), &cwd)
+                .map_err(SessionError::Start)?;
         let configured = self.mcp.servers(&cwd).map_err(SessionError::Start)?;
         let (store, saved) = Store::open(&self.sessions, &cwd, &self.config.model, &resume)
             .map_err(|e| SessionError::Start(format!("{e:#}")))?
@@ -312,6 +315,7 @@ mod tests {
         let agent = AgentConfig {
             system_prompt: Some("You are BUDDY.".into()),
             tools: Some(vec!["grep".into(), "read_file".into()]),
+            ..AgentConfig::default()
         };
         let (factory, _root) = factory_with(api_url(&server), agent, Box::new(vec![]));
         let mut handle = factory
@@ -354,6 +358,36 @@ mod tests {
         assert_eq!(
             body["messages"][0]["content"],
             "You are BUDDY.\n\n# Project instructions (AGENTS.md)\n\nStage files by name."
+        );
+    }
+
+    #[tokio::test]
+    async fn the_users_instructions_join_the_prompt_before_the_projects() {
+        let server = MockServer::start().await;
+        respond(&server, reply(&["Hi"])).await;
+        let home = tempfile::tempdir().unwrap();
+        let user = home.path().join("AGENTS.md");
+        std::fs::write(&user, "Be brief.\n").unwrap();
+        let agent = AgentConfig {
+            system_prompt: Some("You are BUDDY.".into()),
+            user_instructions: Some(user),
+            ..AgentConfig::default()
+        };
+        let (factory, _root) = factory_with(api_url(&server), agent, Box::new(vec![]));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("AGENTS.md"), "Stage files by name.\n").unwrap();
+        let mut handle = factory
+            .new_session(dir.path().into(), Resume::New, vec![])
+            .unwrap();
+        handle.events.recv().await;
+
+        prompt(&mut handle, "hi").await;
+
+        let body = first_request(&server).await;
+        assert_eq!(
+            body["messages"][0]["content"],
+            "You are BUDDY.\n\n# User instructions (~/.axon/AGENTS.md)\n\nBe brief.\
+             \n\n# Project instructions (AGENTS.md)\n\nStage files by name."
         );
     }
 

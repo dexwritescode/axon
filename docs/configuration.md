@@ -65,3 +65,7 @@ For example, with a ratio of `0.5` and `30` seconds, a 10 s request is followed 
 ## Project instructions
 
 If the folder a session starts in has an `AGENTS.md`, its text is added to the end of the system prompt under "Project instructions (AGENTS.md)", with a [profile](profiles.md)'s system prompt too. Only that folder is looked at, not its parents. The file is read each time a session starts or is resumed, so edits show from then on. An empty file adds nothing. A session doesn't start if the file can't be read.
+
+## User instructions
+
+Your own rules for every folder go in `~/.axon/AGENTS.md` (`%USERPROFILE%\.axon\AGENTS.md` on Windows). Its text is added to the system prompt under "User instructions (~/.axon/AGENTS.md)", before the [project's](#project-instructions). Like the project's file, it's read each time a session starts or is resumed, an empty or missing file adds nothing, and a session doesn't start if it can't be read. A [profile](profiles.md) can leave it out with `instructions_exclude_scopes = ["user"]`. [Evals](evals.md) never read it.

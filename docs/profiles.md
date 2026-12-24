@@ -26,10 +26,11 @@ Every field is optional.
 
 | Field | Meaning |
 | --- | --- |
-| `system_prompt` | Replaces Axon's own system prompt; a folder's [`AGENTS.md`](configuration.md#project-instructions) is still added after it |
+| `system_prompt` | Replaces Axon's own system prompt; the [user's](configuration.md#user-instructions) and the folder's [`AGENTS.md`](configuration.md#project-instructions) are still added after it |
 | `tools` | The built-in tools the model gets. Leave it out for all of them; `[]` gives none |
 | `mcp_servers` | MCP servers every session with this profile connects to, by name; see below |
 | `mcp_exclude_scopes` | Scopes whose [MCP servers](mcp.md) this profile's sessions leave out: `"user"`, `"local"` |
+| `instructions_exclude_scopes` | `["user"]` leaves out the [user's instructions](configuration.md#user-instructions), `~/.axon/AGENTS.md` |
 
 The built-in tools are `read_file`, `list_dir`, `grep`, `find`, `write_file`, `edit_file`, `run_command`, `update_plan` and `ask_user`. `command_output` and `stop_command` come with `run_command`: they show a [background command](acp.md#background-commands)'s output and stop one. `ask_user` lets the model ask the user a question mid-turn and get the answer back; see [Questions](tui.md#questions) in the TUI. Over ACP it's a form the editor shows ([ACP](acp.md#questions)); in evals the model always gets "The user didn't answer." `update_plan` keeps the model's [plan](plan.md).
 
