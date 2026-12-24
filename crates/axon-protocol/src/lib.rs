@@ -17,11 +17,14 @@ pub enum Command {
     Cancel,
     /// Answer the `ApprovalRequested` event for the tool call with this `id`.
     /// `reason` says why the call was rejected, for the model; it is used only
-    /// with `approve: false`, and ignored with `approve: true`.
+    /// with `approve: false`, and ignored with `approve: true`. `always`
+    /// with `approve: true` also adds the event's `always` rules to the
+    /// session; it's ignored otherwise.
     Approval {
         id: u64,
         approve: bool,
         reason: Option<String>,
+        always: bool,
     },
     /// Answer the `QuestionAsked` event for the tool call with this `id`;
     /// `None` when the user gave no answer or the frontend can't ask.
@@ -81,7 +84,17 @@ pub enum Event {
     ToolCallStarted { id: u64, name: String, args: String },
     /// The tool call `id` wants to make `change`; it waits for a
     /// `Command::Approval` with the same `id`, or for `Command::Cancel`.
-    ApprovalRequested { id: u64, change: Change },
+    /// `always` holds the rules an approval with `always` adds, which let
+    /// calls like it run without asking; empty when none can be made.
+    ApprovalRequested {
+        id: u64,
+        change: Change,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        always: Vec<String>,
+    },
+    /// The rule `rule` lets calls run without asking for the rest of the
+    /// session, a resumed one too: the user approved a call with `always`.
+    RuleAdded { rule: String },
     /// The tool call `id` asks the user `question` (the `ask_user` tool); it
     /// waits for a `Command::Answer` with the same `id`, or for
     /// `Command::Cancel`.
@@ -469,8 +482,26 @@ mod tests {
                     command: text(),
                     background: false,
                 },
+                always: vec![],
             },
             json!({"type": "approval_requested", "id": 1, "change": {"type": "run_command", "command": "hi"}}),
+        );
+        same(
+            Event::ApprovalRequested {
+                id: 1,
+                change: Change::RunCommand {
+                    command: text(),
+                    background: false,
+                },
+                always: vec!["run_command(hi *)".into()],
+            },
+            json!({"type": "approval_requested", "id": 1, "change": {"type": "run_command", "command": "hi"}, "always": ["run_command(hi *)"]}),
+        );
+        same(
+            Event::RuleAdded {
+                rule: "run_command(hi *)".into(),
+            },
+            json!({"type": "rule_added", "rule": "run_command(hi *)"}),
         );
         same(
             Event::QuestionAsked {

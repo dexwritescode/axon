@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use axon_protocol::{Change, Exit, StepStatus, StopReason, ToolResult};
+use axon_protocol::{Change, Exit, PermissionMode, StepStatus, StopReason, ToolResult};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Position, Rect},
@@ -34,11 +34,18 @@ const COMMITTED_DIFF_ROWS: usize = 20;
 /// The input shows at most this many rows; longer input scrolls.
 const INPUT_ROWS: usize = 5;
 /// The y/n prompt, in parts of one colour each.
-const APPROVAL_PROMPT: [(&str, Color, bool); 3] = [
-    ("  [y] accept", theme::ACCEPT, true),
-    ("  [n] reject", theme::REJECT, true),
-    ("  · Esc cancels", theme::MUTED, false),
-];
+/// `[y] accept`, `[a] always: <rules>` when the core offers rules, then
+/// `[n] reject` and how to cancel.
+fn approval_prompt(always: &[String]) -> Line<'static> {
+    let mut spans = vec![Span::from("  [y] accept").fg(theme::ACCEPT).bold()];
+    if !always.is_empty() {
+        spans.push(Span::from("  [a] always: ").fg(theme::ACCEPT).bold());
+        spans.push(Span::from(always.join(", ")).fg(theme::ACCEPT));
+    }
+    spans.push(Span::from("  [n] reject").fg(theme::REJECT).bold());
+    spans.push(Span::from("  · Esc cancels").fg(theme::MUTED));
+    Line::from(spans)
+}
 
 const LOGO: [&str; 6] = [
     " █████╗ ██╗  ██╗ ██████╗ ███╗   ██╗",
@@ -80,6 +87,10 @@ fn committed(line: &Committed, width: u16, diff_rows: usize) -> Paragraph<'stati
             return Paragraph::new(Line::from(line).fg(theme::MUTED));
         }
         Committed::Plan(steps) => return plan(steps),
+        Committed::RuleAdded(rule) => {
+            let line = format!("  ✓   allowed for this session · {rule}");
+            return Paragraph::new(Line::from(line).fg(theme::MUTED));
+        }
         Committed::Change(Change::WriteFile {
             path,
             old_text,
@@ -195,7 +206,7 @@ pub(crate) fn screen(frame: &mut Frame, app: &App, history: &[Committed]) -> Vie
     let input_width = width.saturating_sub(PROMPT.len() + 1).max(1);
     let mut input_top = app.view.input_top;
     let (input, cursor) = match app.approval {
-        Some(_) => (vec![approval_prompt()], None),
+        Some(_) => (vec![approval_prompt(&app.always)], None),
         None => {
             let (lines, cursor, top) = input(&app.input, input_width, input_top);
             input_top = top;
@@ -205,7 +216,8 @@ pub(crate) fn screen(frame: &mut Frame, app: &App, history: &[Committed]) -> Vie
     // The status line and the separator above it, unless the rows above
     // need the room: a gap, the activity, a separator and the input.
     let fits = usize::from(area.height) >= 3 + input.len() + 2;
-    let status_rows = match fits && !app.settings.status_line.is_empty() {
+    let shown = !app.settings.status_line.is_empty() || app.mode != PermissionMode::Ask;
+    let status_rows = match fits && shown {
         true => 2,
         false => 0,
     };
@@ -319,16 +331,6 @@ fn history_pane(frame: &mut Frame, area: Rect, app: &App, history: &[Committed])
         start = end;
     }
     view
-}
-
-fn approval_prompt() -> Line<'static> {
-    APPROVAL_PROMPT
-        .into_iter()
-        .map(|(text, color, bold)| match bold {
-            true => Span::from(text).fg(color).bold(),
-            false => Span::from(text).fg(color),
-        })
-        .collect()
 }
 
 /// The input's rows, `> ` before the first and `  ` before the rest, at
@@ -702,6 +704,54 @@ mod tests {
     }
 
     #[test]
+    fn the_status_line_starts_with_the_mode_unless_it_is_ask() {
+        let mut app = status_app("");
+        let last = |app: &App| render(app, &[], 50, 14).rows[13].clone();
+
+        assert_eq!(last(&app), "  48k / 65k context · 74 %");
+        app.mode = PermissionMode::AcceptEdits;
+        assert_eq!(last(&app), "  accept-edits · 48k / 65k context · 74 %");
+        app.mode = PermissionMode::Auto;
+        assert_eq!(last(&app), "  auto · 48k / 65k context · 74 %");
+        let screen = render(&app, &[], 50, 14);
+        assert_eq!(screen.buffer[(2, 13)].fg, theme::AUTO_MODE);
+
+        // Shown with the status line turned off, too.
+        app.settings.status_line = "none".parse().unwrap();
+        assert_eq!(last(&app), "  auto");
+        app.mode = PermissionMode::Ask;
+        let screen = render(&app, &[], 50, 14);
+        assert_eq!(screen.rows[13], ">");
+    }
+
+    #[test]
+    fn the_approval_prompt_shows_the_rules_always_would_add() {
+        let mut app = status_app("");
+        app.approval = Some(7);
+        app.always = vec!["run_command(cargo test *)".into()];
+        let screen = render(&app, &[], 80, 14);
+
+        assert_eq!(
+            screen.rows[11],
+            "  [y] accept  [a] always: run_command(cargo test *)  [n] reject  · Esc cancels"
+        );
+        let screen = render(
+            &App::default(),
+            &[Committed::RuleAdded("run_command(ls *)".into())],
+            60,
+            10,
+        );
+        assert!(
+            screen
+                .rows
+                .iter()
+                .any(|row| row == "  ✓   allowed for this session · run_command(ls *)"),
+            "{:?}",
+            screen.rows
+        );
+    }
+
+    #[test]
     fn a_short_screen_gives_the_status_lines_rows_to_the_input() {
         let app = status_app("a\nb\nc");
 
@@ -940,6 +990,7 @@ mod tests {
                 old_text: None,
                 new_text: (1..=30).map(|n| format!("{n}\n")).collect(),
             },
+            always: vec![],
         });
 
         let screen = render(&app, &history, 40, 40);

@@ -2,7 +2,11 @@
 
 use std::str::FromStr;
 
-use ratatui::{style::Stylize, text::Line};
+use axon_protocol::PermissionMode;
+use ratatui::{
+    style::Stylize,
+    text::{Line, Span},
+};
 
 use crate::app::App;
 use crate::theme;
@@ -64,9 +68,24 @@ impl StatusLine {
         self.0.is_empty()
     }
 
+    /// The permission mode first, unless it's `ask`: shown even when no
+    /// items are, so `auto` is never on unseen.
     pub(crate) fn line(&self, app: &App) -> Line<'static> {
         let texts: Vec<String> = self.0.iter().filter_map(|item| item.text(app)).collect();
-        Line::from(format!("{INDENT}{}", texts.join(" · "))).fg(theme::MUTED)
+        let mut spans = vec![Span::from(INDENT)];
+        let mode = match app.mode {
+            PermissionMode::Ask => None,
+            PermissionMode::AcceptEdits => Some(Span::from("accept-edits").fg(theme::MUTED)),
+            PermissionMode::Auto => Some(Span::from("auto").fg(theme::AUTO_MODE).bold()),
+        };
+        if let Some(mode) = mode {
+            spans.push(mode);
+            if !texts.is_empty() {
+                spans.push(Span::from(" · ").fg(theme::MUTED));
+            }
+        }
+        spans.push(Span::from(texts.join(" · ")).fg(theme::MUTED));
+        Line::from(spans)
     }
 }
 

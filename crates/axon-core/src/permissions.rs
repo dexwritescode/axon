@@ -19,6 +19,55 @@ pub struct Permissions {
     pub mode: PermissionMode,
 }
 
+/// The rules that would let calls like `change` to `tool` run without
+/// asking, for the user to add with "always": for a command, its first
+/// word and the next one unless it's a flag (`cargo test *`), for each
+/// part no allow rule (nor one of `added`) lets run; for a file, that file.
+/// None for a command whose text doesn't show what it runs, nor for an MCP
+/// tool, which no rule can name.
+pub(crate) fn always(
+    permissions: &Permissions,
+    tool: &str,
+    change: &Change,
+    added: &[Rule],
+) -> Vec<Rule> {
+    let parse = |text: String| text.parse::<Rule>().ok();
+    match change {
+        Change::RunCommand { command, .. } => {
+            let Split::Parts(parts) = split(command) else {
+                return Vec::new();
+            };
+            let mut rules: Vec<Rule> = Vec::new();
+            for part in &parts {
+                let allowed = permissions
+                    .allow
+                    .iter()
+                    .chain(added)
+                    .chain(&rules)
+                    .any(|rule| rule.tool == tool && rule.matches(part));
+                if allowed {
+                    continue;
+                }
+                let mut words = part.split_whitespace();
+                let mut prefix = words.next().unwrap_or_default().to_string();
+                if let Some(next) = words.next().filter(|word| !word.starts_with('-')) {
+                    prefix = format!("{prefix} {next}");
+                }
+                let text = format!("{tool}({} *)", globset::escape(&prefix));
+                match parse(text) {
+                    Some(rule) => rules.push(rule),
+                    None => return Vec::new(),
+                }
+            }
+            rules
+        }
+        Change::WriteFile { path, .. } => parse(format!("{tool}({})", globset::escape(path)))
+            .into_iter()
+            .collect(),
+        Change::CallTool { .. } => Vec::new(),
+    }
+}
+
 /// Whether `mode` runs `change` without asking, when no rule decides it.
 pub(crate) fn runs_unasked(mode: PermissionMode, change: &Change) -> bool {
     match mode {
@@ -40,29 +89,28 @@ pub(crate) enum Decision {
 }
 
 impl Permissions {
-    /// Deny rules first, then allow rules; `tool` is the name the model
-    /// called, `change` what the call would do.
-    pub(crate) fn decide(&self, tool: &str, change: &Change) -> Decision {
+    /// Deny rules first, then allow rules and the session's `added` ones;
+    /// `tool` is the name the model called, `change` what the call would do.
+    pub(crate) fn decide(&self, tool: &str, change: &Change, added: &[Rule]) -> Decision {
+        let allow: Vec<&Rule> = self.allow.iter().chain(added).collect();
         match change {
             Change::RunCommand { command, .. } => {
                 let split = split(command);
                 let parts = match &split {
                     Split::Parts(parts) | Split::Unsafe(parts) => parts,
                 };
-                let matching = |rules: &[Rule], part: &str| {
-                    rules
-                        .iter()
-                        .find(|rule| rule.tool == tool && rule.matches(part))
-                        .cloned()
-                };
-                if let Some(rule) = parts.iter().find_map(|part| matching(&self.deny, part)) {
-                    return Decision::Deny(rule);
+                let matching = |part: &str, rule: &&Rule| rule.tool == tool && rule.matches(part);
+                if let Some(rule) = parts
+                    .iter()
+                    .find_map(|part| self.deny.iter().find(|rule| matching(part, rule)))
+                {
+                    return Decision::Deny(rule.clone());
                 }
                 match split {
                     Split::Parts(parts)
                         if parts
                             .iter()
-                            .all(|part| matching(&self.allow, part).is_some()) =>
+                            .all(|part| allow.iter().any(|rule| matching(part, rule))) =>
                     {
                         Decision::Allow
                     }
@@ -73,7 +121,7 @@ impl Permissions {
                 let applies = |rule: &&Rule| rule.tool == tool && rule.matches(path);
                 if let Some(rule) = self.deny.iter().find(applies) {
                     Decision::Deny(rule.clone())
-                } else if self.allow.iter().any(|rule| applies(&rule)) {
+                } else if allow.iter().any(applies) {
                     Decision::Allow
                 } else {
                     Decision::Ask
@@ -92,13 +140,17 @@ pub struct Rule {
     tool: String,
     /// None matches every call of the tool.
     pattern: Option<GlobMatcher>,
+    /// For a command pattern ending in ` *`, the command without
+    /// arguments, which it matches too: `cargo test *` matches `cargo test`.
+    bare: Option<String>,
 }
 
 impl Rule {
     fn matches(&self, target: &str) -> bool {
-        self.pattern
-            .as_ref()
-            .is_none_or(|pattern| pattern.is_match(target))
+        match &self.pattern {
+            None => true,
+            Some(pattern) => pattern.is_match(target) || self.bare.as_deref() == Some(target),
+        }
     }
 }
 
@@ -163,10 +215,17 @@ impl FromStr for Rule {
                     .compile_matcher(),
             ),
         };
+        let bare = pattern
+            .as_ref()
+            .filter(|_| tool == "run_command")
+            .and_then(|pattern| pattern.glob().glob().strip_suffix(" *"))
+            .filter(|bare| !bare.contains(['*', '?', '[', '{', '\\']))
+            .map(String::from);
         Ok(Self {
             text: text.into(),
             tool: tool.into(),
             pattern,
+            bare,
         })
     }
 }
@@ -399,24 +458,24 @@ mod tests {
         );
 
         assert_eq!(
-            p.decide("run_command", &command("cargo test -p core")),
+            p.decide("run_command", &command("cargo test -p core"), &[]),
             Decision::Allow
         );
         assert_eq!(
-            p.decide("run_command", &command("git status && cargo test")),
+            p.decide("run_command", &command("git status && cargo test"), &[]),
             Decision::Allow
         );
         assert_eq!(
-            p.decide("run_command", &command("cargo test && rm -rf target")),
+            p.decide("run_command", &command("cargo test && rm -rf target"), &[]),
             Decision::Ask
         );
         assert_eq!(
-            p.decide("run_command", &command("git status -s")),
+            p.decide("run_command", &command("git status -s"), &[]),
             Decision::Ask
         );
         // The prefix matches, but what runs can't be read: no rule allows it.
         assert_eq!(
-            p.decide("run_command", &command("cargo test $(rm -rf ~)")),
+            p.decide("run_command", &command("cargo test $(rm -rf ~)"), &[]),
             Decision::Ask
         );
     }
@@ -426,18 +485,91 @@ mod tests {
         let p = permissions(&["run_command"], &["run_command(git push*)"]);
 
         assert_eq!(
-            p.decide("run_command", &command("git add a && git push origin")),
+            p.decide("run_command", &command("git add a && git push origin"), &[]),
             Decision::Deny("run_command(git push*)".parse().unwrap())
         );
         // Deny still reads what it can of an unsafe command.
         assert_eq!(
-            p.decide("run_command", &command("git push > log.txt")),
+            p.decide("run_command", &command("git push > log.txt"), &[]),
             Decision::Deny("run_command(git push*)".parse().unwrap())
         );
         assert_eq!(
-            p.decide("run_command", &command("git pull")),
+            p.decide("run_command", &command("git pull"), &[]),
             Decision::Allow
         );
+    }
+
+    #[test]
+    fn a_pattern_ending_in_space_star_matches_the_bare_command_but_not_a_longer_word() {
+        let p = permissions(&["run_command(cargo test *)", "run_command(ls*)"], &[]);
+        let decide = |text| p.decide("run_command", &command(text), &[]);
+
+        assert_eq!(decide("cargo test"), Decision::Allow);
+        assert_eq!(decide("cargo test -p core"), Decision::Allow);
+        assert_eq!(decide("cargo testx"), Decision::Ask);
+        // Without the space, `*` takes any letters: the profile's choice.
+        assert_eq!(decide("lsof"), Decision::Allow);
+    }
+
+    #[test]
+    fn rules_added_in_the_session_allow_but_deny_still_wins() {
+        let p = permissions(&[], &["run_command(git push*)"]);
+        let added = rules(&["run_command(git *)"]);
+
+        assert_eq!(
+            p.decide("run_command", &command("git status"), &added),
+            Decision::Allow
+        );
+        assert_eq!(
+            p.decide("run_command", &command("git push"), &added),
+            Decision::Deny("run_command(git push*)".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn always_suggests_a_prefix_for_each_part_not_yet_allowed_or_a_file() {
+        let p = permissions(&["run_command(cd *)"], &[]);
+        let texts = |tool: &str, change: &Change, added: &[Rule]| {
+            always(&p, tool, change, added)
+                .iter()
+                .map(Rule::to_string)
+                .collect::<Vec<_>>()
+        };
+        let run = |text| texts("run_command", &command(text), &[]);
+
+        assert_eq!(run("cargo test -p core"), ["run_command(cargo test *)"]);
+        assert_eq!(run("ls -la"), ["run_command(ls *)"]);
+        assert_eq!(run("ls"), ["run_command(ls *)"]);
+        // `cd` is allowed already; the same prefix twice is one rule.
+        assert_eq!(
+            run("cd x && git add a && git add b | wc -l"),
+            ["run_command(git add *)", "run_command(wc *)"]
+        );
+        assert!(run("cargo test $(rm -rf ~)").is_empty());
+        let added = rules(&["run_command(git add *)"]);
+        assert_eq!(
+            texts("run_command", &command("git add a && git status"), &added),
+            ["run_command(git status *)"]
+        );
+        assert_eq!(
+            texts("edit_file", &write("src/main.rs"), &[]),
+            ["edit_file(src/main.rs)"]
+        );
+        // A glob character in a path matches only itself.
+        let odd = always(&p, "write_file", &write("app/[id].tsx"), &[]);
+        assert_eq!(
+            permissions(&[], &[]).decide("write_file", &write("app/[id].tsx"), &odd),
+            Decision::Allow
+        );
+        assert_eq!(
+            permissions(&[], &[]).decide("write_file", &write("app/i.tsx"), &odd),
+            Decision::Ask
+        );
+        let call = Change::CallTool {
+            tool: "open_app".into(),
+            args: "{}".into(),
+        };
+        assert!(texts("open_app", &call, &[]).is_empty());
     }
 
     #[test]
@@ -448,21 +580,30 @@ mod tests {
         );
 
         assert_eq!(
-            p.decide("write_file", &write("docs/a/b.md")),
+            p.decide("write_file", &write("docs/a/b.md"), &[]),
             Decision::Allow
         );
         assert_eq!(
-            p.decide("write_file", &write("docs/secret.md")),
+            p.decide("write_file", &write("docs/secret.md"), &[]),
             Decision::Deny("write_file(docs/secret.md)".parse().unwrap())
         );
-        assert_eq!(p.decide("edit_file", &write("src/lib.rs")), Decision::Allow);
+        assert_eq!(
+            p.decide("edit_file", &write("src/lib.rs"), &[]),
+            Decision::Allow
+        );
         // `*` stays in one folder.
-        assert_eq!(p.decide("edit_file", &write("src/a/lib.rs")), Decision::Ask);
+        assert_eq!(
+            p.decide("edit_file", &write("src/a/lib.rs"), &[]),
+            Decision::Ask
+        );
         // A write_file rule says nothing about edit_file.
-        assert_eq!(p.decide("edit_file", &write("docs/a.md")), Decision::Ask);
+        assert_eq!(
+            p.decide("edit_file", &write("docs/a.md"), &[]),
+            Decision::Ask
+        );
         // Nor does a write rule about commands.
         assert_eq!(
-            p.decide("run_command", &command("docs/a.md")),
+            p.decide("run_command", &command("docs/a.md"), &[]),
             Decision::Ask
         );
     }
@@ -470,7 +611,7 @@ mod tests {
     #[test]
     fn without_rules_everything_asks() {
         let p = Permissions::default();
-        assert_eq!(p.decide("run_command", &command("ls")), Decision::Ask);
-        assert_eq!(p.decide("write_file", &write("a")), Decision::Ask);
+        assert_eq!(p.decide("run_command", &command("ls"), &[]), Decision::Ask);
+        assert_eq!(p.decide("write_file", &write("a"), &[]), Decision::Ask);
     }
 }

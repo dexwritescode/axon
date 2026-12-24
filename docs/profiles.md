@@ -77,13 +77,13 @@ By default every file write and command asks first ([modes](#permission-modes) c
 
 ```toml
 [permissions]
-allow = ["run_command(cargo test*)", "run_command(git status)", "write_file(docs/**)"]
+allow = ["run_command(cargo test *)", "run_command(git status)", "write_file(docs/**)"]
 deny  = ["run_command(git push*)", "run_command(sudo *)"]
 ```
 
 A rule is a tool that asks (`run_command`, `write_file` or `edit_file`) with an optional pattern in brackets; without one it matches every call of that tool.
 
-- A command pattern matches the whole command, `*` matching anything: `cargo test*` matches `cargo test -p core`.
+- A command pattern matches the whole command, `*` matching anything: `cargo test*` matches `cargo test -p core`, and `cargo testx` too. A pattern ending in a space and `*` also matches the command alone, so `cargo test *` matches `cargo test` and `cargo test -p core`, but not `cargo testx`; prefer that form.
 - A path pattern matches the path relative to the working folder: `*` stays within a folder, `**` crosses folders. `write_file` and `edit_file` rules are separate.
 
 Deny rules come first, then allow rules; a call neither decides asks. A denied call doesn't run: the model is told which rule refused it and the turn goes on.
@@ -93,6 +93,8 @@ A command is split into the commands it runs, on `&&`, `||`, `;`, `|`, `&` and n
 Rules are a guard against mistakes, not a sandbox. A model can run the same thing in a way no pattern sees: a script it writes and runs, a variable, an alias. Anything that must never happen needs a boundary outside the model's reach.
 
 Deny rules also apply in [evals](evals.md), which approve everything else.
+
+In the terminal UI, approving a call with [always](tui.md#always) adds an allow rule to the session, after the profile's; the profile's deny rules still win.
 
 ### Permission modes
 
