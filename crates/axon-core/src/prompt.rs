@@ -16,19 +16,30 @@ pub(crate) fn system(cwd: &Path) -> String {
     )
 }
 
-/// `system` followed by the working directory's AGENTS.md, if it has one
-/// with any text.
-pub(crate) fn with_instructions(system: String, cwd: &Path) -> io::Result<String> {
-    let text = match std::fs::read_to_string(cwd.join(INSTRUCTIONS)) {
-        Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(system),
-        Err(e) => return Err(e),
-    };
-    match text.trim() {
-        "" => Ok(system),
-        text => Ok(format!(
-            "{system}\n\n# Project instructions ({INSTRUCTIONS})\n\n{text}"
-        )),
+/// `system` followed by the user's instructions file, `user`, and then the
+/// working directory's AGENTS.md, each only if it's there with any text.
+/// An error names the file that couldn't be read.
+pub(crate) fn with_instructions(
+    system: String,
+    user: Option<&Path>,
+    cwd: &Path,
+) -> Result<String, String> {
+    let mut prompt = system;
+    if let Some(text) = user.map(read).transpose()?.flatten() {
+        prompt = format!("{prompt}\n\n# User instructions (~/.axon/{INSTRUCTIONS})\n\n{text}");
+    }
+    if let Some(text) = read(&cwd.join(INSTRUCTIONS))? {
+        prompt = format!("{prompt}\n\n# Project instructions ({INSTRUCTIONS})\n\n{text}");
+    }
+    Ok(prompt)
+}
+
+/// The trimmed text of `path`; None if it's missing or empty.
+fn read(path: &Path) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text.trim().to_string()).filter(|text| !text.is_empty())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
     }
 }
 
@@ -41,7 +52,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(INSTRUCTIONS), "\nRun the tests.\n\n").unwrap();
 
-        let prompt = with_instructions(system(dir.path()), dir.path()).unwrap();
+        let prompt = with_instructions(system(dir.path()), None, dir.path()).unwrap();
 
         assert_eq!(
             prompt,
@@ -55,9 +66,50 @@ mod tests {
     #[test]
     fn a_missing_or_empty_agents_md_leaves_the_prompt_alone() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(with_instructions("P".into(), dir.path()).unwrap(), "P");
+        assert_eq!(
+            with_instructions("P".into(), None, dir.path()).unwrap(),
+            "P"
+        );
 
         std::fs::write(dir.path().join(INSTRUCTIONS), " \n\n").unwrap();
-        assert_eq!(with_instructions("P".into(), dir.path()).unwrap(), "P");
+        assert_eq!(
+            with_instructions("P".into(), None, dir.path()).unwrap(),
+            "P"
+        );
+    }
+
+    #[test]
+    fn the_users_instructions_come_before_the_projects() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("user.md");
+        std::fs::write(&user, "Be brief.\n").unwrap();
+        std::fs::write(dir.path().join(INSTRUCTIONS), "Run the tests.").unwrap();
+
+        assert_eq!(
+            with_instructions("P".into(), Some(&user), dir.path()).unwrap(),
+            "P\n\n# User instructions (~/.axon/AGENTS.md)\n\nBe brief.\
+             \n\n# Project instructions (AGENTS.md)\n\nRun the tests."
+        );
+    }
+
+    #[test]
+    fn a_missing_or_empty_user_file_adds_nothing_and_an_unreadable_one_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("user.md");
+        assert_eq!(
+            with_instructions("P".into(), Some(&user), dir.path()).unwrap(),
+            "P"
+        );
+
+        std::fs::write(&user, "\n \n").unwrap();
+        assert_eq!(
+            with_instructions("P".into(), Some(&user), dir.path()).unwrap(),
+            "P"
+        );
+
+        std::fs::remove_file(&user).unwrap();
+        std::fs::create_dir(&user).unwrap();
+        let error = with_instructions("P".into(), Some(&user), dir.path()).unwrap_err();
+        assert!(error.starts_with(&user.display().to_string()), "{error}");
     }
 }

@@ -1,6 +1,6 @@
 //! Axon's configuration, read from env vars, the profile file
 //! `AXON_PROFILE` names and the MCP server files in `~/.axon`. The only
-//! place config is read.
+//! place config is read; the instructions files are read by each session.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -45,9 +45,13 @@ impl Config {
     ) -> Result<Self, ConfigError> {
         let lookup = move |name: &str| lookup(name).filter(|value| !value.is_empty());
         let profile = agent(&lookup)?;
+        let mut agent = profile.agent;
+        if !profile.exclude_user_instructions {
+            agent.user_instructions = home.as_ref().map(|home| home.join(".axon/AGENTS.md"));
+        }
         Ok(Self {
             model: model(&lookup)?,
-            agent: profile.agent,
+            agent,
             sessions: sessions_dir(&lookup, home.clone())?,
             paste_token_chars: paste_token_chars(&lookup)?,
             status_line: lookup("AXON_STATUS_LINE"),
@@ -313,6 +317,8 @@ struct Profile {
     mcp_servers: BTreeMap<String, ServerEntry>,
     #[serde(default)]
     mcp_exclude_scopes: Vec<String>,
+    #[serde(default)]
+    instructions_exclude_scopes: Vec<String>,
 }
 
 /// An `[mcp_servers.<name>]` entry, as in Claude Code's `mcpServers`: a
@@ -343,6 +349,8 @@ struct ProfileConfig {
     mcp_servers: Vec<McpServer>,
     /// The scopes whose servers this profile's sessions don't get.
     mcp_exclude_scopes: Vec<Scope>,
+    /// Whether this profile's sessions leave out the user's instructions.
+    exclude_user_instructions: bool,
 }
 
 /// The profile file `AXON_PROFILE` names, or the default without one.
@@ -394,13 +402,24 @@ fn profile(text: &str, lookup: impl Fn(&str) -> Option<String>) -> Result<Profil
                 })
         })
         .collect::<Result<_, _>>()?;
+    if let Some(name) = profile
+        .instructions_exclude_scopes
+        .iter()
+        .find(|name| *name != "user")
+    {
+        return Err(format!(
+            "instructions_exclude_scopes: {name} can't be left out; only user can"
+        ));
+    }
     Ok(ProfileConfig {
         agent: AgentConfig {
             system_prompt: profile.system_prompt,
             tools: profile.tools,
+            user_instructions: None,
         },
         mcp_servers,
         mcp_exclude_scopes,
+        exclude_user_instructions: !profile.instructions_exclude_scopes.is_empty(),
     })
 }
 
@@ -982,7 +1001,8 @@ allow = ["measure"]
         assert_eq!(config.sessions, PathBuf::from("/home/u/.axon/sessions"));
         assert_eq!(config.paste_token_chars, None);
         assert_eq!(config.status_line, None);
-        assert_eq!(config.agent, AgentConfig::default());
+        assert_eq!(config.agent.system_prompt, None);
+        assert_eq!(config.agent.tools, None);
         assert_eq!(config.mcp.dir, Some(PathBuf::from("/home/u/.axon")));
 
         let homeless = Config::read(empty, None);
@@ -1134,6 +1154,32 @@ command = "/bin/other"
         assert_eq!(
             only.servers(&cwd).unwrap(),
             [(Scope::Profile, profile[0].clone())]
+        );
+    }
+
+    #[test]
+    fn the_users_instructions_are_in_the_home_folder_unless_the_profile_leaves_them_out() {
+        let home = tempfile::tempdir().unwrap();
+        let config = Config::read(|_| None, Some(home.path().into())).unwrap();
+        assert_eq!(
+            config.agent.user_instructions,
+            Some(home.path().join(".axon/AGENTS.md"))
+        );
+
+        let sessions = |name: &str| (name == "AXON_SESSIONS_DIR").then(|| "/s".to_string());
+        let homeless = Config::read(sessions, None).unwrap();
+        assert_eq!(homeless.agent.user_instructions, None);
+
+        let file = home.path().join("buddy.toml");
+        fs::write(&file, "instructions_exclude_scopes = ['user']").unwrap();
+        let path = file.to_str().unwrap().to_string();
+        let set = move |name: &str| (name == "AXON_PROFILE").then(|| path.clone());
+        let config = Config::read(set, Some(home.path().into())).unwrap();
+        assert_eq!(config.agent.user_instructions, None);
+
+        assert_eq!(
+            profile("instructions_exclude_scopes = ['project']", no_vars),
+            Err("instructions_exclude_scopes: project can't be left out; only user can".into())
         );
     }
 

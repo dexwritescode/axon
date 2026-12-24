@@ -36,7 +36,7 @@ tests = ["test_totals.py"]
 
 Without `rev`, the model starts from the task's `repo/` folder.
 
-An `AGENTS.md` at the top of the folder the model starts in joins its system prompt, as in any session ([Project instructions](configuration.md#project-instructions)).
+An `AGENTS.md` at the top of the folder the model starts in joins its system prompt, as in any session ([Project instructions](configuration.md#project-instructions)). The [user's instructions](configuration.md#user-instructions) in `~/.axon/AGENTS.md` don't, so results don't depend on who runs them.
 
 ## Scoring
 
