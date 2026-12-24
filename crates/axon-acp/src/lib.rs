@@ -17,7 +17,7 @@ use agent_client_protocol::schema::v1::{
     PromptResponse, RequestPermissionOutcome, RequestPermissionRequest, SessionNotification,
     SessionUpdate, StopReason as AcpStop, StringPropertySchema, ToolCall, ToolCallContent,
     ToolCallId, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
-    UnstructuredCommandInput,
+    UnstructuredCommandInput, UsageUpdate,
 };
 use agent_client_protocol::{Agent, Client, ConnectTo, ConnectionTo, Error, Stdio};
 use axon_protocol::{
@@ -58,6 +58,8 @@ struct Session {
 struct Events {
     receiver: mpsc::Receiver<Event>,
     early: VecDeque<Event>,
+    /// The model's context size, once the session told it.
+    limit: Option<u64>,
 }
 
 impl Events {
@@ -153,6 +155,7 @@ async fn serve_on(
                         let events = Events {
                             receiver: handle.events,
                             early: VecDeque::new(),
+                            limit: None,
                         };
                         let session = Session {
                             cwd: request.cwd,
@@ -337,10 +340,15 @@ impl Prompt<'_> {
                 Event::CommandFinished {
                     call, exit, output, ..
                 } => self.update(command_finished(call, exit, output))?,
+                Event::ContextLimit { tokens } => events.limit = tokens,
+                // ACP's usage update needs the context size too.
+                Event::ContextUsed { tokens } => {
+                    if let Some(size) = events.limit {
+                        self.update(SessionUpdate::UsageUpdate(UsageUpdate::new(tokens, size)))?
+                    }
+                }
                 // Nothing to show for it in ACP.
-                Event::ContextLimit { .. }
-                | Event::ContextUsed { .. }
-                | Event::Compacted { .. }
+                Event::Compacted { .. }
                 | Event::History { .. }
                 | Event::ToolCallStreaming { .. }
                 | Event::Usage(_)
@@ -1078,6 +1086,36 @@ mod tests {
                 entry("lock", PlanEntryStatus::InProgress),
                 entry("test", PlanEntryStatus::Pending),
             ]))]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_context_in_use_goes_to_the_client_once_its_size_is_known() {
+        let mut test = start(Answer::Allow).await;
+        let pending = test.prompt(&["hi"]);
+        test.core.next().await;
+        for event in [
+            // Without the size, ACP's usage update can't be sent.
+            Event::ContextUsed { tokens: 500 },
+            Event::ContextLimit {
+                tokens: Some(262_144),
+            },
+            Event::ContextUsed { tokens: 1200 },
+            Event::ContextUsed { tokens: 1500 },
+            Event::TurnEnded {
+                stop: StopReason::EndTurn,
+            },
+        ] {
+            test.core.send(event).await;
+        }
+        response(pending).await.unwrap();
+
+        assert_eq!(
+            test.updates(),
+            [
+                SessionUpdate::UsageUpdate(UsageUpdate::new(1200, 262_144)),
+                SessionUpdate::UsageUpdate(UsageUpdate::new(1500, 262_144)),
+            ]
         );
     }
 

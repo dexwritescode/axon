@@ -17,6 +17,7 @@ Zed starts `axon` itself, so install it on your PATH first with `cargo install -
 - Approval through `session/request_permission` for file changes (with a diff), commands and MCP tools
 - The model's questions (`ask_user`) through `elicitation/create`, for clients that show forms
 - The model's [plan](plan.md) (`update_plan`) as a `plan` session update
+- The context in use, of the model's context size, as a `usage_update` session update during a prompt: after each reply and as the turn ends, like the [terminal UI's status line](tui.md#status-line). Not sent when the server doesn't report the context size
 - Background commands, reported when they end ([below](#background-commands))
 - The `/compact [focus]` slash command, listed with `available_commands_update` when a session starts; see [Session compaction](compaction.md#compact)
 
