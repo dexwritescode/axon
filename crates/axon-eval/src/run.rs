@@ -191,6 +191,7 @@ async fn drive(mut session: SessionHandle, prompt: &str, limit: Duration) -> Tur
                     id,
                     approve: true,
                     reason: None,
+                    always: false,
                 };
                 let _ = session.commands.send(approve).await;
             }
@@ -397,7 +398,12 @@ pub(crate) mod tests {
                             old_text: None,
                             new_text: "fixed\n".into(),
                         };
-                        send(Event::ApprovalRequested { id: 1, change }).await;
+                        send(Event::ApprovalRequested {
+                            id: 1,
+                            change,
+                            always: vec![],
+                        })
+                        .await;
                         let Some(Command::Approval { approve: true, .. }) = command_rx.recv().await
                         else {
                             return;

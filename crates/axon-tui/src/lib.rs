@@ -184,16 +184,22 @@ async fn step(
                 commands.send(Command::Cancel).await.ok()?;
                 Some(Vec::new())
             }
+            Some(Action::SetMode(mode)) => {
+                commands.send(Command::SetMode { mode }).await.ok()?;
+                Some(Vec::new())
+            }
             Some(Action::Answer {
                 id,
                 approve,
                 reason,
+                always,
             }) => {
                 commands
                     .send(Command::Approval {
                         id,
                         approve,
                         reason: reason.clone(),
+                        always,
                     })
                     .await
                     .ok()?;

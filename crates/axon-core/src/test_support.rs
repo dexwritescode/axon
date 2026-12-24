@@ -125,6 +125,7 @@ pub(crate) fn agent(server: &MockServer, cwd: &Path) -> Agent {
         cwd,
         permissions: Default::default(),
         mode: Default::default(),
+        added: Default::default(),
         max_requests: Some(25),
         request_pause: RequestPause::Fixed(Duration::ZERO),
         retry_waits: &[],
@@ -315,6 +316,7 @@ pub(crate) async fn prompt_answering(
                 id: *id,
                 approve,
                 reason: None,
+                always: false,
             }]
         }
         _ => vec![],

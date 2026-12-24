@@ -25,7 +25,7 @@ use crate::context::Context;
 use crate::mcp::Mcp;
 use crate::message::Message;
 use crate::model::{Delta, ModelClient, RequestPause, ServerError, ToolCall, ToolCalls};
-use crate::permissions::{Decision, Permissions, runs_unasked};
+use crate::permissions::{Decision, Permissions, Rule, always, runs_unasked};
 use crate::tools::{self, Action, Printed, Seen};
 
 const CANCELLED: &str = "cancelled by user";
@@ -43,8 +43,9 @@ pub(crate) struct Answer {
 }
 
 pub(crate) enum UserReply {
-    /// The change may run.
-    Approve,
+    /// The change may run; with `always`, the rules the request offered
+    /// are added to the session.
+    Approve { always: bool },
     /// The user said no; `reason` is why, for the model.
     Reject(Option<String>),
     /// `None`: no answer.
@@ -74,6 +75,8 @@ pub(crate) struct Agent {
     pub(crate) permissions: Permissions,
     /// What calls no rule decides do; starts as `permissions.mode`.
     pub(crate) mode: Mutex<PermissionMode>,
+    /// Allow rules the user added with "always", after `permissions.allow`.
+    pub(crate) added: Mutex<Vec<Rule>>,
     /// Model requests per prompt before the turn stops; `None` means no
     /// limit.
     pub(crate) max_requests: Option<usize>,
@@ -595,17 +598,45 @@ impl Agent {
         events: &mpsc::Sender<Event>,
     ) -> Result<Result<(), Outcome>> {
         let mode = *self.mode.lock().expect("mode lock");
-        Ok(match self.permissions.decide(tool, &change) {
+        let (decision, offered) = {
+            let added = self.added.lock().expect("added lock");
+            let decision = self.permissions.decide(tool, &change, &added);
+            let offered = match decision {
+                Decision::Ask => always(&self.permissions, tool, &change, &added),
+                _ => Vec::new(),
+            };
+            (decision, offered)
+        };
+        Ok(match decision {
             Decision::Deny(rule) => Err(Outcome::failed(format!(
                 "denied by the rule {rule}; it won't run, so do it another way or ask the user"
             ))),
             Decision::Allow => Ok(()),
             Decision::Ask if self.mcp.allows(tool) || runs_unasked(mode, &change) => Ok(()),
-            Decision::Ask => match asking.ask(change, events).await? {
-                Some(UserReply::Approve) => Ok(()),
-                answer => Err(Outcome::not_approved(answer)),
-            },
+            Decision::Ask => {
+                let texts = offered.iter().map(Rule::to_string).collect();
+                match asking.ask(change, texts, events).await? {
+                    Some(UserReply::Approve { always }) => {
+                        if always {
+                            self.add_rules(offered, events).await?;
+                        }
+                        Ok(())
+                    }
+                    answer => Err(Outcome::not_approved(answer)),
+                }
+            }
         })
+    }
+
+    /// Let the calls `rules` allow run without asking, for the rest of the
+    /// session.
+    async fn add_rules(&self, rules: Vec<Rule>, events: &mpsc::Sender<Event>) -> Result<()> {
+        for rule in rules {
+            let text = rule.to_string();
+            self.added.lock().expect("added lock").push(rule);
+            events.send(Event::RuleAdded { rule: text }).await?;
+        }
+        Ok(())
     }
 
     /// Run a call to an MCP tool, once `permit` lets it.
@@ -739,16 +770,18 @@ struct Asking<'a> {
 }
 
 impl Asking<'_> {
-    /// Show `change` and wait for the user: their answer, or `None` if the
-    /// turn is cancelled first. Answers to other calls are ignored.
+    /// Show `change`, with the rules `always` would add, and wait for the
+    /// user: their answer, or `None` if the turn is cancelled first. Answers to other calls are ignored.
     async fn ask(
         &mut self,
         change: Change,
+        always: Vec<String>,
         events: &mpsc::Sender<Event>,
     ) -> Result<Option<UserReply>> {
         let event = Event::ApprovalRequested {
             id: self.id,
             change,
+            always,
         };
         self.wait(event, events).await
     }
@@ -766,7 +799,7 @@ impl Asking<'_> {
         };
         Ok(self.wait(event, events).await?.map(|reply| match reply {
             UserReply::Text(text) => text.filter(|text| !text.trim().is_empty()),
-            UserReply::Approve | UserReply::Reject(_) => None,
+            UserReply::Approve { .. } | UserReply::Reject(_) => None,
         }))
     }
 
@@ -1818,7 +1851,8 @@ mod tests {
                         path: "sub/new.txt".into(),
                         old_text: None,
                         new_text: "hi\n".into()
-                    }
+                    },
+                    always: rules(&["write_file(sub/new.txt)"]),
                 },
                 finished(1, ToolResult::Output("wrote sub/new.txt".into())),
             ]
@@ -1850,7 +1884,8 @@ mod tests {
                     path: "notes.txt".into(),
                     old_text: Some("remember the milk\n".into()),
                     new_text: "remember the eggs\n".into()
-                }
+                },
+                always: rules(&["edit_file(notes.txt)"]),
             }
         );
         assert_eq!(
@@ -1905,6 +1940,7 @@ mod tests {
                 id: *id,
                 approve: false,
                 reason: Some("use the shorter name".into()),
+                always: false,
             }],
             _ => vec![],
         })
@@ -1963,6 +1999,11 @@ mod tests {
             "A"
         );
         assert!(!dir.path().join(".env").exists());
+    }
+
+    /// Rule texts, as an approval request offers them.
+    fn rules(texts: &[&str]) -> Vec<String> {
+        texts.iter().map(|text| text.to_string()).collect()
     }
 
     /// The tool calls that asked, by name.
@@ -2061,6 +2102,7 @@ mod tests {
                 id: waiting.expect("asked first"),
                 approve: true,
                 reason: None,
+                always: false,
             }],
             _ => vec![],
         })
@@ -2157,7 +2199,8 @@ mod tests {
                     change: Change::RunCommand {
                         command: "cat notes.txt; exit 2".into(),
                         background: false,
-                    }
+                    },
+                    always: rules(&["run_command(cat notes.txt *)", "run_command(exit 2 *)"]),
                 },
                 finished(
                     1,
@@ -2206,7 +2249,12 @@ mod tests {
                     change: Change::RunCommand {
                         command: command.into(),
                         background: true,
-                    }
+                    },
+                    always: rules(&[
+                        "run_command(sleep 0.5 *)",
+                        "run_command(cat notes.txt *)",
+                        "run_command(exit 1 *)"
+                    ]),
                 },
                 finished(1, ToolResult::Output(STARTED.into())),
                 delta("On it."),
@@ -2390,6 +2438,7 @@ mod tests {
                         id,
                         approve: true,
                         reason: None,
+                        always: false,
                     };
                     handle.commands.send(approve).await.unwrap();
                     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2504,6 +2553,7 @@ mod tests {
                 id: 99,
                 approve: true,
                 reason: None,
+                always: false,
             })
             .await
             .unwrap();

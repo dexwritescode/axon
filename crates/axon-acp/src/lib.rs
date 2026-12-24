@@ -303,7 +303,7 @@ impl Prompt<'_> {
                         fields,
                     )))?
                 }
-                Event::ApprovalRequested { id, change } => {
+                Event::ApprovalRequested { id, change, .. } => {
                     let approve = self.ask(id, change).await;
                     self.commands
                         .send(Command::Approval {
@@ -312,6 +312,7 @@ impl Prompt<'_> {
                             // ACP's permission options carry no text, so the
                             // user says why with the next prompt.
                             reason: None,
+                            always: false,
                         })
                         .await
                         .map_err(|_| ended())?;
@@ -353,8 +354,8 @@ impl Prompt<'_> {
                 | Event::ToolCallStreaming { .. }
                 | Event::Usage(_)
                 | Event::Paused { .. } => {}
-                // ACP session modes come later.
-                Event::ModeChanged { .. } => {}
+                // ACP session modes and "always" options come later.
+                Event::ModeChanged { .. } | Event::RuleAdded { .. } => {}
             }
         }
     }
@@ -1250,12 +1251,17 @@ mod tests {
         let pending = test.prompt(&["change"]);
         test.core.next().await;
         test.core
-            .send(Event::ApprovalRequested { id: 3, change })
+            .send(Event::ApprovalRequested {
+                id: 3,
+                change,
+                always: vec![],
+            })
             .await;
         let Command::Approval {
             id,
             reason,
             approve,
+            always: false,
         } = test.core.next().await
         else {
             panic!("expected an approval");

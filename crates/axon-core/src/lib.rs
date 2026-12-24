@@ -172,6 +172,7 @@ impl SessionFactory for CoreFactory {
                 cwd,
                 permissions: self.agent.permissions.clone(),
                 mode: self.agent.permissions.mode.into(),
+                added: Default::default(),
                 max_requests: self.config.max_turn_requests,
                 request_pause: self.config.request_pause,
                 retry_waits: &turn::RETRY_WAITS,

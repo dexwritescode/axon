@@ -69,6 +69,12 @@ async fn run(
     if let Some(steps) = steps {
         *agent.plan.lock().expect("plan lock") = steps;
     }
+    // And with the rules the user added with "always".
+    let added = saved.past.iter().filter_map(|item| match item {
+        Past::Event(Event::RuleAdded { rule }) => rule.parse().ok(),
+        _ => None,
+    });
+    agent.added.lock().expect("added lock").extend(added);
     if !saved.past.is_empty() {
         let items = saved.past;
         if events.send(Event::History { items }).await.is_err() {
@@ -357,12 +363,13 @@ async fn turn(
                     id,
                     approve,
                     reason,
+                    always,
                 }) => {
                     // A reason the user meant is never blank: a line of spaces
                     // rejects as an empty one does.
                     let reason = reason.filter(|reason| !reason.trim().is_empty());
                     let reply = if approve {
-                        UserReply::Approve
+                        UserReply::Approve { always }
                     } else {
                         UserReply::Reject(reason)
                     };
@@ -394,8 +401,9 @@ mod tests {
     use super::*;
     use crate::store::Store;
     use crate::test_support::{
-        agent, client_error, delta, end, prompt, reply, reply_using, respond, sent_messages,
-        spawn_limited, spawn_saving, spawn_started, tool_calls,
+        agent, client_error, delta, end, prompt, prompt_answering, prompt_replying, reply,
+        reply_using, respond, sent_messages, spawn_limited, spawn_saving, spawn_started,
+        tool_calls,
     };
     use axon_protocol::{Past, PermissionMode, Resume};
     use serde_json::json;
@@ -1556,6 +1564,69 @@ mod tests {
         Store::open(root, cwd, "test-model", &Resume::Latest)
             .unwrap()
             .expect("a saved session")
+    }
+
+    #[tokio::test]
+    async fn an_always_approval_lets_the_next_calls_run_and_lasts_when_resumed() {
+        let server = MockServer::start().await;
+        respond(
+            &server,
+            tool_calls(&[
+                ("c1", "run_command", r#"{"command":"ls -a"}"#),
+                ("c2", "run_command", r#"{"command":"ls -l"}"#),
+            ]),
+        )
+        .await;
+        respond(&server, reply(&["Listed."])).await;
+        respond(
+            &server,
+            tool_calls(&[("c3", "run_command", r#"{"command":"ls"}"#)]),
+        )
+        .await;
+        respond(&server, reply(&["Listed again."])).await;
+        let root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path(), cwd.path(), "test-model");
+        let mut handle =
+            spawn_saving(agent(&server, cwd.path()), store, Default::default(), ()).await;
+
+        let events = prompt_replying(&mut handle, "list", |event| match event {
+            Event::ApprovalRequested { id, .. } => vec![Command::Approval {
+                id: *id,
+                approve: true,
+                reason: None,
+                always: true,
+            }],
+            _ => vec![],
+        })
+        .await;
+
+        let rule = "run_command(ls *)".to_string();
+        let asked: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::ApprovalRequested { always, .. } => Some(always.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asked, [vec![rule.clone()]], "{events:?}");
+        assert!(events.contains(&Event::RuleAdded { rule: rule.clone() }));
+        drop(handle.commands);
+        while handle.events.recv().await.is_some() {}
+
+        let (store, saved) = open(root.path(), cwd.path());
+        let mut handle = spawn_saving(agent(&server, cwd.path()), store, saved, ()).await;
+        let Some(Event::History { .. }) = handle.events.recv().await else {
+            panic!("the history first");
+        };
+        // Rejecting, so a call that asks fails the test instead of waiting.
+        let events = prompt_answering(&mut handle, "again", Some(false)).await;
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::ApprovalRequested { .. })),
+            "{events:?}"
+        );
     }
 
     #[tokio::test]

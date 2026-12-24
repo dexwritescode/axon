@@ -545,7 +545,8 @@ mod tests {
         assert!(
             approved.contains(&Event::ApprovalRequested {
                 id: 1,
-                change: asked
+                change: asked,
+                always: vec![],
             }),
             "{approved:?}"
         );

@@ -13,6 +13,8 @@ pub(crate) const ERROR: Color = Color::Red;
 pub(crate) const DONE: Color = Color::Green;
 /// A change the user rejected: their choice, not an error.
 pub(crate) const REJECTED: Color = Color::Rgb(232, 163, 61);
+/// The `auto` permission mode in the status line: everything runs.
+pub(crate) const AUTO_MODE: Color = Color::Rgb(232, 163, 61);
 /// Tool calls and their results.
 pub(crate) const TOOL: Color = Color::DarkGray;
 /// Secondary text: activity, the separator, diff notes.

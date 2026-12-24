@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::mem;
 use std::time::{Duration, Instant};
 
-use axon_protocol::{Change, Command, Event, Past, Step, StopReason, ToolResult};
+use axon_protocol::{Change, Command, Event, Past, PermissionMode, Step, StopReason, ToolResult};
 use chrono::{DateTime, Local};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 
@@ -44,6 +44,11 @@ pub(crate) struct App {
     /// The id of a tool call waiting for y or n; its change is already in
     /// the history and the y/n prompt replaces the input.
     pub(crate) approval: Option<u64>,
+    /// The rules `a` adds to the session for the change waiting; empty
+    /// when the core offers none, and then `a` does nothing.
+    pub(crate) always: Vec<String>,
+    /// The session's permission mode, as it last told it.
+    pub(crate) mode: PermissionMode,
     /// `n` was pressed on the change of tool call `id`: the input now takes
     /// the reason for the rejection.
     pub(crate) reason: Option<Reason>,
@@ -178,7 +183,11 @@ pub(crate) enum Action {
         id: u64,
         approve: bool,
         reason: Option<String>,
+        /// Approved, also letting calls like it run for the session.
+        always: bool,
     },
+    /// Switch the session to this permission mode.
+    SetMode(PermissionMode),
     /// The user's answer to a question; `None` when they sent nothing.
     Reply {
         id: u64,
@@ -216,6 +225,17 @@ pub(crate) enum Committed {
     },
     /// The model's plan, as it set it.
     Plan(Vec<Step>),
+    /// A rule the user added with "always", for the rest of the session.
+    RuleAdded(String),
+}
+
+/// The mode Shift+Tab switches to from `mode`.
+fn next_mode(mode: PermissionMode) -> PermissionMode {
+    match mode {
+        PermissionMode::Ask => PermissionMode::AcceptEdits,
+        PermissionMode::AcceptEdits => PermissionMode::Auto,
+        PermissionMode::Auto => PermissionMode::Ask,
+    }
 }
 
 impl App {
@@ -226,6 +246,9 @@ impl App {
             KeyCode::End if key.modifiers == KeyModifiers::CONTROL => {
                 return self.scroll_by(i64::from(self.view.rows));
             }
+            // Any time, an approval waiting too: the calls after it use the
+            // new mode; it shows once the session confirms it.
+            KeyCode::BackTab => return Some(Action::SetMode(next_mode(self.mode))),
             _ => {}
         }
         if self.approval.is_some() {
@@ -280,12 +303,20 @@ impl App {
         }
     }
 
-    /// While a change waits, only y, n and the cancel keys do anything; other
-    /// keys are ignored.
+    /// While a change waits, only y, a (when it offers rules), n and the
+    /// cancel keys do anything; other keys are ignored.
     fn on_approval_key(&mut self, key: KeyEvent) -> Option<Action> {
         match (key.code, key.modifiers) {
-            (KeyCode::Char('y' | 'Y'), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+            (
+                KeyCode::Char(c @ ('y' | 'Y' | 'a' | 'A')),
+                KeyModifiers::NONE | KeyModifiers::SHIFT,
+            ) => {
+                let always = c.eq_ignore_ascii_case(&'a');
+                if always && self.always.is_empty() {
+                    return None;
+                }
                 let id = self.approval.take()?;
+                self.always.clear();
                 let activity = match self.calls.get(&id) {
                     Some(name) => Activity::Running(name.clone()),
                     None => Activity::Thinking,
@@ -295,6 +326,7 @@ impl App {
                     id,
                     approve: true,
                     reason: None,
+                    always,
                 })
             }
             (KeyCode::Char('n' | 'N'), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
@@ -339,6 +371,7 @@ impl App {
                     id,
                     approve: false,
                     reason: Some(reason).filter(|reason| !reason.is_empty()),
+                    always: false,
                 })
             }
             (KeyCode::Up, _) => {
@@ -595,9 +628,10 @@ impl App {
                 committed.push(Committed::Question(question));
                 committed
             }
-            Event::ApprovalRequested { id, change } => {
+            Event::ApprovalRequested { id, change, always } => {
                 self.set_activity(Activity::Approving);
                 self.approval = Some(id);
+                self.always = always;
                 let mut committed = self.take_reply();
                 committed.push(Committed::Change(change));
                 committed
@@ -643,8 +677,11 @@ impl App {
             Event::CommandFinished { .. } => Vec::new(),
             // Kept in the session for measuring; not shown.
             Event::Usage(_) => Vec::new(),
-            // Not shown yet; the mode is switched from the TUI later.
-            Event::ModeChanged { .. } => Vec::new(),
+            Event::ModeChanged { mode } => {
+                self.mode = mode;
+                Vec::new()
+            }
+            Event::RuleAdded { rule } => vec![Committed::RuleAdded(rule)],
             Event::History { items } => items
                 .into_iter()
                 .flat_map(|item| match item {
@@ -1208,6 +1245,7 @@ mod tests {
         app.on_event(Event::ApprovalRequested {
             id: 7,
             change: change(),
+            always: vec![],
         });
         app
     }
@@ -1261,6 +1299,7 @@ mod tests {
         let committed = app.on_event(Event::ApprovalRequested {
             id: 7,
             change: change(),
+            always: vec![],
         });
 
         assert_eq!(
@@ -1275,6 +1314,65 @@ mod tests {
     }
 
     #[test]
+    fn a_approves_and_adds_the_offered_rules_and_does_nothing_without_them() {
+        let mut app = asked_app();
+        assert_eq!(app.on_key(key(KeyCode::Char('a'))), None);
+        assert_eq!(app.approval, Some(7));
+
+        app.on_event(Event::ApprovalRequested {
+            id: 8,
+            change: change(),
+            always: vec!["write_file(a.txt)".into()],
+        });
+        assert_eq!(
+            app.on_key(key(KeyCode::Char('a'))),
+            Some(Action::Answer {
+                id: 8,
+                approve: true,
+                reason: None,
+                always: true,
+            })
+        );
+        assert!(app.approval.is_none() && app.always.is_empty());
+        assert_eq!(
+            app.on_event(Event::RuleAdded {
+                rule: "write_file(a.txt)".into()
+            }),
+            [Committed::RuleAdded("write_file(a.txt)".into())]
+        );
+    }
+
+    #[test]
+    fn shift_tab_asks_for_the_next_mode_at_any_time_and_the_session_sets_it() {
+        let shift_tab = KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT);
+        let mut app = App::default();
+        let next = |app: &mut App| match app.on_key(shift_tab) {
+            Some(Action::SetMode(mode)) => {
+                app.on_event(Event::ModeChanged { mode });
+                mode
+            }
+            other => panic!("{other:?}"),
+        };
+
+        assert_eq!(next(&mut app), PermissionMode::AcceptEdits);
+        assert_eq!(next(&mut app), PermissionMode::Auto);
+        assert_eq!(next(&mut app), PermissionMode::Ask);
+        // Shown only once the session says so.
+        assert_eq!(
+            app.on_key(shift_tab),
+            Some(Action::SetMode(PermissionMode::AcceptEdits))
+        );
+        assert_eq!(app.mode, PermissionMode::Ask);
+        // While a change waits for y or n, too; it keeps waiting.
+        let mut asked = asked_app();
+        assert_eq!(
+            asked.on_key(shift_tab),
+            Some(Action::SetMode(PermissionMode::AcceptEdits))
+        );
+        assert_eq!(asked.approval, Some(7));
+    }
+
+    #[test]
     fn y_accepts_runs_and_the_result_follows_the_change() {
         let mut app = asked_app();
 
@@ -1283,7 +1381,8 @@ mod tests {
             Some(Action::Answer {
                 id: 7,
                 approve: true,
-                reason: None
+                reason: None,
+                always: false,
             })
         );
         assert!(app.approval.is_none());
@@ -1313,7 +1412,8 @@ mod tests {
             Some(Action::Answer {
                 id: 7,
                 approve: false,
-                reason: None
+                reason: None,
+                always: false,
             })
         );
         assert!(app.reason.is_none());
@@ -1340,7 +1440,8 @@ mod tests {
             Some(Action::Answer {
                 id: 7,
                 approve: false,
-                reason: Some("use the shorter name".into())
+                reason: Some("use the shorter name".into()),
+                always: false,
             })
         );
         assert!(app.reason.is_none());
@@ -1364,6 +1465,7 @@ mod tests {
             app.on_event(Event::ApprovalRequested {
                 id: 7,
                 change: change(),
+                always: vec![],
             });
 
             app.on_key(key(KeyCode::Char('n')));
