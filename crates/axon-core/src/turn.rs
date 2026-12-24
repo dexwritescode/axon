@@ -608,9 +608,7 @@ impl Agent {
             (decision, offered)
         };
         Ok(match decision {
-            Decision::Deny(rule) => Err(Outcome::failed(format!(
-                "denied by the rule {rule}; it won't run, so do it another way or ask the user"
-            ))),
+            Decision::Deny(rule) => Err(Outcome::denied(&rule)),
             Decision::Allow => Ok(()),
             Decision::Ask if self.mcp.allows(tool) || runs_unasked(mode, &change) => Ok(()),
             Decision::Ask => {
@@ -686,6 +684,18 @@ impl Outcome {
         Self {
             for_model: format!("error: {error}"),
             result: ToolResult::Failed(error),
+            reason: None,
+        }
+    }
+
+    /// A deny rule refused the call: it didn't run, and the model hears which
+    /// rule.
+    fn denied(rule: &Rule) -> Self {
+        Self {
+            for_model: format!(
+                "error: denied by the rule {rule}; it won't run, so do it another way or ask the user"
+            ),
+            result: ToolResult::Denied(rule.to_string()),
             reason: None,
         }
     }
@@ -2057,14 +2067,18 @@ mod tests {
             assert_eq!(asked_for(&events), expected, "{mode}: {events:?}");
             assert!(dir.path().join("a.txt").exists(), "{mode}");
             assert!(dir.path().join("ran").exists(), "{mode}");
-            let denied = events.iter().any(|event| {
-                matches!(
-                    event,
-                    Event::ToolCallFinished { id: 3, result: ToolResult::Failed(error) }
-                        if error.contains("denied by the rule run_command(git push*)")
-                )
-            });
-            assert!(denied, "{mode}: {events:?}");
+            let denied = Event::ToolCallFinished {
+                id: 3,
+                result: ToolResult::Denied("run_command(git push*)".into()),
+            };
+            assert!(events.contains(&denied), "{mode}: {events:?}");
+            // The model hears which rule refused it.
+            let sent = sent_messages(&server).await;
+            assert_eq!(
+                sent[1][4]["content"],
+                "error: denied by the rule run_command(git push*); it won't run, \
+                 so do it another way or ask the user"
+            );
         }
     }
 

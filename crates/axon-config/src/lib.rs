@@ -1284,6 +1284,18 @@ command = "/bin/other"
     }
 
     #[test]
+    fn the_unattended_profile_runs_in_auto_and_refuses_pushes() {
+        let text = include_str!("../../../profiles/unattended.toml");
+        let permissions = profile(text, no_vars).unwrap().agent.permissions;
+        assert_eq!(permissions.mode, PermissionMode::Auto);
+        assert!(
+            permissions
+                .deny
+                .contains(&"run_command(git push *)".parse().unwrap())
+        );
+    }
+
+    #[test]
     fn a_profile_can_leave_out_the_user_and_local_scopes() {
         let excluded = |text: &str| profile(text, no_vars).map(|p| p.mcp_exclude_scopes);
 

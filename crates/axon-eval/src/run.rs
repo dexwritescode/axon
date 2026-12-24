@@ -57,6 +57,8 @@ pub struct Outcome {
     pub tool_calls: usize,
     /// Tool calls that returned `Failed`.
     pub tool_failures: usize,
+    /// Tool calls a deny rule refused.
+    pub denied: usize,
     /// Commands that ended other than with exit code 0.
     pub command_failures: usize,
     /// The session's `Error` events.
@@ -139,6 +141,7 @@ pub async fn run(
         tests_changed,
         tool_calls: turn.tool_calls,
         tool_failures: turn.tool_failures,
+        denied: turn.denied,
         command_failures: turn.command_failures,
         errors: turn.errors,
         secs,
@@ -158,14 +161,15 @@ struct Turn {
     stop: Option<StopReason>,
     tool_calls: usize,
     tool_failures: usize,
+    denied: usize,
     command_failures: usize,
     errors: Vec<String>,
     requests: usize,
     usage: Usage,
 }
 
-/// Sends `prompt`, approves every change, and counts what happens until the
-/// turn ends; cancels it after `limit`. Then closes the session and waits for
+/// Sends `prompt` and counts what happens until the turn ends, the session
+/// running in auto mode; cancels it after `limit`. Then closes the session and waits for
 /// it to finish saving. A session that goes away closes its events, which
 /// ends the turn without a stop reason.
 async fn drive(mut session: SessionHandle, prompt: &str, limit: Duration) -> Turn {
@@ -186,14 +190,18 @@ async fn drive(mut session: SessionHandle, prompt: &str, limit: Duration) -> Tur
         };
         let Some(event) = event else { break };
         match event {
+            // Auto mode asks for nothing; if a call asks all the same, it
+            // doesn't run, and the run says so.
             Event::ApprovalRequested { id, .. } => {
-                let approve = Command::Approval {
+                turn.errors
+                    .push(format!("tool call {id} asked for approval in auto mode"));
+                let reject = Command::Approval {
                     id,
-                    approve: true,
+                    approve: false,
                     reason: None,
                     always: false,
                 };
-                let _ = session.commands.send(approve).await;
+                let _ = session.commands.send(reject).await;
             }
             // Nobody is there to answer: the model gets "The user didn't answer."
             Event::QuestionAsked { id, .. } => {
@@ -203,6 +211,7 @@ async fn drive(mut session: SessionHandle, prompt: &str, limit: Duration) -> Tur
             Event::ToolCallStarted { .. } => turn.tool_calls += 1,
             Event::ToolCallFinished { result, .. } => match result {
                 ToolResult::Failed(_) => turn.tool_failures += 1,
+                ToolResult::Denied(_) => turn.denied += 1,
                 ToolResult::Command { exit, .. } if exit != Exit::Code(0) => {
                     turn.command_failures += 1
                 }
@@ -392,22 +401,8 @@ pub(crate) mod tests {
                         send(usage(1000, 200, Some(150))).await;
                         let name = "write_file".into();
                         let args = r#"{"path":"notes.txt"}"#.into();
+                        // Auto mode: it runs without asking.
                         send(Event::ToolCallStarted { id: 1, name, args }).await;
-                        let change = Change::WriteFile {
-                            path: "notes.txt".into(),
-                            old_text: None,
-                            new_text: "fixed\n".into(),
-                        };
-                        send(Event::ApprovalRequested {
-                            id: 1,
-                            change,
-                            always: vec![],
-                        })
-                        .await;
-                        let Some(Command::Approval { approve: true, .. }) = command_rx.recv().await
-                        else {
-                            return;
-                        };
                         fs::write(cwd.join("notes.txt"), "fixed\n").unwrap();
                         if let Stub::FixAndCommit = stub {
                             git(&cwd, &["commit", "-qam", "fix"]).await.unwrap();
@@ -429,6 +424,23 @@ pub(crate) mod tests {
                             exit,
                         };
                         send(Event::ToolCallFinished { id: 2, result }).await;
+                        let result = ToolResult::Denied("run_command(git push *)".into());
+                        send(Event::ToolCallFinished { id: 3, result }).await;
+                        let change = Change::RunCommand {
+                            command: "ls".into(),
+                            background: false,
+                        };
+                        send(Event::ApprovalRequested {
+                            id: 4,
+                            change,
+                            always: vec![],
+                        })
+                        .await;
+                        let Some(Command::Approval { approve: false, .. }) =
+                            command_rx.recv().await
+                        else {
+                            return;
+                        };
                         send(Event::Error {
                             message: "oops".into(),
                         })
@@ -587,7 +599,12 @@ pub(crate) mod tests {
         assert!(!outcome.pass);
         assert_eq!(outcome.tool_failures, 1);
         assert_eq!(outcome.command_failures, 1);
-        assert_eq!(outcome.errors, ["oops"]);
+        assert_eq!(outcome.denied, 1);
+        // A call that asks anyway is refused, and said.
+        assert_eq!(
+            outcome.errors,
+            ["tool call 4 asked for approval in auto mode", "oops"]
+        );
         assert_eq!(diff(root.path()), "");
     }
 

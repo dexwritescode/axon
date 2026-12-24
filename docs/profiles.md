@@ -86,13 +86,13 @@ A rule is a tool that asks (`run_command`, `write_file` or `edit_file`) with an 
 - A command pattern matches the whole command, `*` matching anything: `cargo test*` matches `cargo test -p core`, and `cargo testx` too. A pattern ending in a space and `*` also matches the command alone, so `cargo test *` matches `cargo test` and `cargo test -p core`, but not `cargo testx`; prefer that form.
 - A path pattern matches the path relative to the working folder: `*` stays within a folder, `**` crosses folders. `write_file` and `edit_file` rules are separate.
 
-Deny rules come first, then allow rules; a call neither decides asks. A denied call doesn't run: the model is told which rule refused it and the turn goes on.
+Deny rules come first, then allow rules; a call neither decides asks. A denied call doesn't run: the model is told which rule refused it and the turn goes on. The terminal UI shows it as `✗ denied by <rule>`.
 
 A command is split into the commands it runs, on `&&`, `||`, `;`, `|`, `&` and new lines (not inside quotes). It's allowed only if every one of them matches an allow rule, and denied if any matches a deny rule. A command whose text doesn't show what it runs is never allowed by a rule, so it asks: one with `$`, backticks, a redirection into or out of a file (`2>&1` is fine), brackets, an unclosed quote, or a program that runs text as a command (`sh -c`, `eval`, `xargs`...). Deny rules still check the parts they can read.
 
 Rules are a guard against mistakes, not a sandbox. A model can run the same thing in a way no pattern sees: a script it writes and runs, a variable, an alias. Anything that must never happen needs a boundary outside the model's reach.
 
-Deny rules also apply in [evals](evals.md), which approve everything else.
+Deny rules also apply in [evals](evals.md), which run in `auto`. [`profiles/unattended.toml`](../profiles/unattended.toml) is a profile for runs nobody watches, evals or the terminal UI: `auto` with deny rules for pushing, network tools, installing and `sudo`.
 
 In the terminal UI, approving a call with [always](tui.md#always) adds an allow rule to the session, after the profile's; the profile's deny rules still win.
 

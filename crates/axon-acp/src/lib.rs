@@ -544,6 +544,7 @@ fn finished(result: ToolResult) -> (ToolCallStatus, String) {
         ToolResult::Output(output) => (ToolCallStatus::Completed, output),
         ToolResult::Failed(error) => (ToolCallStatus::Failed, error),
         ToolResult::Rejected => (ToolCallStatus::Failed, "Rejected".into()),
+        ToolResult::Denied(rule) => (ToolCallStatus::Failed, format!("Denied by the rule {rule}")),
         ToolResult::Command {
             head,
             cut,

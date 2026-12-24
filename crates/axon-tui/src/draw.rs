@@ -117,6 +117,12 @@ fn committed(line: &Committed, width: u16, diff_rows: usize) -> Paragraph<'stati
                     tool_line("  ←   ", theme::ERROR, name, &preview(error))
                 }
                 ToolResult::Rejected => tool_line("  ✗   ", theme::REJECTED, name, "rejected"),
+                ToolResult::Denied(rule) => tool_line(
+                    "  ✗   ",
+                    theme::REJECTED,
+                    name,
+                    &format!("denied by {rule}"),
+                ),
                 ToolResult::Command { head, exit, .. } => command_result(name, head, *exit),
             };
         }
@@ -1022,6 +1028,15 @@ mod tests {
         assert_eq!(
             text(committed(&rejected, 80, COMMITTED_DIFF_ROWS), 80),
             ["  ✗   edit_file  rejected"]
+        );
+        let denied = Committed::ToolResult {
+            name: "run_command".into(),
+            result: ToolResult::Denied("run_command(git push *)".into()),
+        };
+        let paragraph = committed(&denied, 80, COMMITTED_DIFF_ROWS);
+        assert_eq!(
+            text(paragraph, 80),
+            ["  ✗   run_command  denied by run_command(git push *)"]
         );
 
         let accepted = Committed::Change(Change::WriteFile {

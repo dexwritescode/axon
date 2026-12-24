@@ -14,6 +14,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use axon_config::Config;
 use axon_core::{AgentConfig, CoreFactory};
+use axon_protocol::PermissionMode;
 
 const USAGE: &str = "usage: axon-eval <tasks> <out> [--runs N] [--turn-minutes N]";
 
@@ -45,11 +46,13 @@ async fn main() -> Result<()> {
     share_build(&out)?;
     let model = config.model.model.clone();
     // Only the profile's servers and no user instructions, so results don't
-    // depend on the machine.
-    let agent = AgentConfig {
+    // depend on the machine. In auto mode, as nobody is there to answer:
+    // what the profile's deny rules don't refuse runs.
+    let mut agent = AgentConfig {
         user_instructions: None,
         ..config.agent
     };
+    agent.permissions.mode = PermissionMode::Auto;
     let factory = CoreFactory::new(
         config.model,
         agent,
