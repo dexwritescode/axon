@@ -643,6 +643,8 @@ impl App {
             Event::CommandFinished { .. } => Vec::new(),
             // Kept in the session for measuring; not shown.
             Event::Usage(_) => Vec::new(),
+            // Not shown yet; the mode is switched from the TUI later.
+            Event::ModeChanged { .. } => Vec::new(),
             Event::History { items } => items
                 .into_iter()
                 .flat_map(|item| match item {
