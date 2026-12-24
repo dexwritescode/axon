@@ -217,7 +217,14 @@ impl Agent {
             }
             if reply.cancelled || reply.truncated || reply.timed_out.is_some() {
                 // Even when empty, so the next prompt doesn't follow a user message.
-                history.push(assistant_message(reply.text, &[], reply.reasoning)?);
+                // Thinking cut off at the token limit is unfinished: it isn't sent
+                // back (its deltas stay in the session file).
+                let reasoning = if reply.truncated {
+                    String::new()
+                } else {
+                    reply.reasoning
+                };
+                history.push(assistant_message(reply.text, &[], reasoning)?);
                 // Cut off at the token limit, then timed out waiting for the
                 // stream's end: it's the token limit that stopped it.
                 let stop = if reply.cancelled {
@@ -877,6 +884,37 @@ mod tests {
                 vec![some("Plan A")],
                 vec![some("Plan A"), some("Done")]
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_reasoning_of_a_reply_cut_off_at_the_limit_is_not_sent_back() {
+        let server = MockServer::start().await;
+        let dir = TempDir::new().unwrap();
+        let mut handle = spawn_started(Agent {
+            reasoning_history: ReasoningHistory::All,
+            ..agent(&server, dir.path())
+        })
+        .await;
+        respond(&server, thinking("Plan A", false, None)).await;
+        let cut = [chunk(
+            json!({"reasoning_content": "Hmm, but"}),
+            Some("length"),
+        )];
+        respond(&server, sse(&cut)).await;
+        respond(&server, reply(&["fine"])).await;
+
+        prompt(&mut handle, "go").await;
+        assert_eq!(
+            prompt(&mut handle, "again").await.last(),
+            Some(&end(StopReason::MaxTokens))
+        );
+        prompt(&mut handle, "once more").await;
+
+        let some = |text: &str| Some(text.to_string());
+        assert_eq!(
+            sent_reasoning(&server).await,
+            [vec![], vec![some("Plan A")], vec![some("Plan A"), None]]
         );
     }
 

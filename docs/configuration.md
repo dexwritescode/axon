@@ -34,6 +34,8 @@ A thinking model plans its tool calls in its reasoning, so Axon sends each reply
 
 By default only the current turn's goes back: what the model thought since your last prompt. That's OpenAI's rule for gpt-oss, and DeepSeek, Kimi and GLM need it while they call tools. With `all`, earlier turns' goes back as well; Qwen 3.6 and later were trained to use it. Reasoning adds up fast, so `all` fills the context sooner.
 
+A reply cut off at `AXON_MAX_TOKENS` ends the turn, and its reasoning is never sent back: it's unfinished, often a model going in circles. The session file still has it.
+
 When a request wouldn't fit in the context with all of its reasoning, the oldest is left out first. Compaction only sums up what came before the turn, so this is what keeps a long turn going.
 
 ### Failed requests
