@@ -430,6 +430,11 @@ impl Agent {
                     usage = counts;
                     let tokens =
                         counts.prompt_tokens.unwrap_or(0) + counts.completion_tokens.unwrap_or(0);
+                    // What this request filled, as the server counted it, the
+                    // reasoning sent back included; a failed request tells nothing.
+                    if counts.prompt_tokens.is_some() {
+                        events.send(Event::ContextUsed { tokens }).await?;
+                    }
                     // The reasoning sent, and the reply's, estimated on the
                     // low side (4 bytes a token), so the size left reads high.
                     let reasoning = thought + reply.reasoning.len() as u64 / 4;
@@ -789,7 +794,7 @@ mod tests {
     use super::*;
     use crate::test_support::{
         agent, chunk, client_error, delta, end, prompt, prompt_answering, prompt_replying, reply,
-        respond, sent_messages, spawn_limited, spawn_started, sse, tool_calls,
+        reply_using, respond, sent_messages, spawn_limited, spawn_started, sse, tool_calls,
     };
     use axon_protocol::SessionHandle;
     use axon_protocol::{Change, Command};
@@ -1592,6 +1597,63 @@ mod tests {
         );
         let events = prompt(&mut handle, "again").await;
         assert!(matches!(events[..], [Event::Error { .. }, _]), "{events:?}");
+    }
+
+    /// Run a turn directly, returning the `ContextUsed` sizes it sent.
+    async fn context_used_in_a_turn(agent: &Agent) -> Vec<u64> {
+        let (events, mut received) = mpsc::channel(256);
+        let mut history = vec![ChatCompletionRequestUserMessage::from("go").into()];
+        let (_answer, mut answers) = mpsc::unbounded_channel();
+        let _ = agent
+            .turn(
+                &mut history,
+                &events,
+                &mut answers,
+                &mut 0,
+                &CancellationToken::new(),
+                &mut None,
+            )
+            .await;
+        drop(events);
+        let mut sizes = Vec::new();
+        while let Some(event) = received.recv().await {
+            if let Event::ContextUsed { tokens } = event {
+                sizes.push(tokens);
+            }
+        }
+        sizes
+    }
+
+    #[tokio::test]
+    async fn each_reply_tells_the_context_it_filled_as_the_server_counted_it() {
+        let server = MockServer::start().await;
+        let dir = TempDir::new().unwrap();
+        respond(&server, thinking("Look first.", true, Some(1200))).await;
+        respond(&server, reply_using(&["Done."], 1500)).await;
+
+        let sizes = context_used_in_a_turn(&agent(&server, dir.path())).await;
+
+        assert_eq!(sizes, [1200, 1500]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_request_or_one_without_counts_tells_no_context_size() {
+        let server = MockServer::start().await;
+        let dir = TempDir::new().unwrap();
+        respond(&server, reply(&["Hi"])).await;
+        assert!(
+            context_used_in_a_turn(&agent(&server, dir.path()))
+                .await
+                .is_empty()
+        );
+
+        let server = MockServer::start().await;
+        respond(&server, client_error()).await;
+        assert!(
+            context_used_in_a_turn(&agent(&server, dir.path()))
+                .await
+                .is_empty()
+        );
     }
 
     /// Run a turn directly with a one-slot event channel, cancelling as soon

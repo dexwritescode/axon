@@ -58,7 +58,7 @@ Below the input, the status line shows the context in use, of the model's contex
   48k / 65k context · 74 %
 ```
 
-It updates when a session starts and after each turn. Over 75 %, the next prompt first [compacts](compaction.md) the conversation. The number comes from the server; what it hasn't measured yet, such as a resumed or cancelled turn, is estimated.
+It updates when a session starts, after each reply of the model (as the server counted that request, reasoning sent back included), and after each turn. Over 75 %, the next prompt first [compacts](compaction.md) the conversation. The number comes from the server; what it hasn't measured yet, such as a resumed or cancelled turn, is estimated.
 
 Axon asks the server for the context size. Every `AXON_BACKEND` except `openai` reports it; Ollama and LM Studio only while the model is loaded. Without it, the line shows only the tokens in use.
 

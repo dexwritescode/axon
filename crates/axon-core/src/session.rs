@@ -681,7 +681,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_context_in_use_is_told_at_the_start_and_as_each_turn_ends() {
+    async fn the_context_in_use_is_told_at_the_start_after_each_reply_and_as_each_turn_ends() {
         let server = MockServer::start().await;
         respond(&server, reply_using(&["Hi"], 800)).await;
         let root = tempfile::tempdir().unwrap();
@@ -703,6 +703,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(handle.events.recv().await, Some(delta("Hi")));
+        // What the request filled, as soon as the server counted it.
+        assert_eq!(
+            handle.events.recv().await,
+            Some(Event::ContextUsed { tokens: 800 })
+        );
         // The reply's counts, as the server reported them.
         assert_eq!(
             handle.events.recv().await,
