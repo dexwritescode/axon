@@ -57,6 +57,10 @@ async fn run(
     if events.send(Event::ContextUsed { tokens }).await.is_err() {
         return;
     }
+    let mode = *agent.mode.lock().expect("mode lock");
+    if events.send(Event::ModeChanged { mode }).await.is_err() {
+        return;
+    }
     // A resumed session goes on with the plan it last had.
     let steps = saved.past.iter().rev().find_map(|item| match item {
         Past::Event(Event::Plan { steps }) => Some(steps.clone()),
@@ -196,6 +200,9 @@ async fn run(
                                     let message = "a turn is already running".to_string();
                                     let _ = events.send(Event::Error { message }).await;
                                 }
+                                Some(Command::SetMode { mode }) => {
+                                    let _ = events.send(agent.set_mode(mode)).await;
+                                }
                                 Some(Command::Approval { .. } | Command::Answer { .. }) => {}
                                 None => {
                                     frontend_open = false;
@@ -212,6 +219,11 @@ async fn run(
                     if events.send(event).await.is_err() {
                         return;
                     }
+                }
+            }
+            Command::SetMode { mode } => {
+                if events.send(agent.set_mode(mode)).await.is_err() {
+                    return;
                 }
             }
             Command::Cancel | Command::Approval { .. } | Command::Answer { .. } => {}
@@ -284,7 +296,8 @@ fn with_notices(notices: &[String], text: String) -> String {
 }
 
 /// Run a turn while still serving commands: `Cancel` stops it, approvals and
-/// answers go to it, and a second `Prompt` is refused. Its events go to the frontend
+/// answers go to it, `SetMode` applies to its next calls, and a second
+/// `Prompt` is refused. Its events go to the frontend
 /// and into `record`. If the frontend goes away, the turn is cancelled.
 /// First, a history near the context `limit` is compacted; the summary
 /// comes back with how the turn ended.
@@ -358,6 +371,11 @@ async fn turn(
                 Some(Command::Answer { id, answer: text }) => {
                     let _ = answer.send(Answer { id, reply: UserReply::Text(text) });
                 }
+                // Not kept in the turn's record: a resumed session starts
+                // in the configured mode.
+                Some(Command::SetMode { mode }) => {
+                    let _ = events.send(agent.set_mode(mode)).await;
+                }
                 Some(Command::Prompt { .. } | Command::Compact { .. }) => {
                     let message = "a turn is already running".to_string();
                     let _ = events.send(Event::Error { message }).await;
@@ -379,7 +397,7 @@ mod tests {
         agent, client_error, delta, end, prompt, reply, reply_using, respond, sent_messages,
         spawn_limited, spawn_saving, spawn_started, tool_calls,
     };
-    use axon_protocol::{Past, Resume};
+    use axon_protocol::{Past, PermissionMode, Resume};
     use serde_json::json;
     use std::path::Path;
     use std::time::Duration;
@@ -695,6 +713,11 @@ mod tests {
         assert_eq!(
             handle.events.recv().await,
             Some(Event::ContextUsed { tokens: empty })
+        );
+        let mode = PermissionMode::Ask;
+        assert_eq!(
+            handle.events.recv().await,
+            Some(Event::ModeChanged { mode })
         );
         let text = "hi".into();
         handle
@@ -1571,8 +1594,10 @@ mod tests {
         };
         // The resumed history counts, on top of the system prompt and tools.
         assert!(tokens > agent(&server, cwd.path()).size(&[]), "{tokens}");
+        let mode = PermissionMode::Ask;
+        assert_eq!(all.recv().await, Some(Event::ModeChanged { mode }));
         let Some(Event::History { items }) = all.recv().await else {
-            panic!("History should follow ContextUsed");
+            panic!("History should follow ModeChanged");
         };
         // Each reply's usage is saved too, for measuring afterwards.
         assert_eq!(

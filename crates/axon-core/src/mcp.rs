@@ -337,7 +337,9 @@ mod tests {
     use crate::test_support::{
         agent, end, prompt, prompt_answering, reply, respond, sent_messages, spawn_mcp, tool_calls,
     };
-    use axon_protocol::{Change, Command, Event, SessionHandle, StopReason, ToolResult};
+    use axon_protocol::{
+        Change, Command, Event, PermissionMode, SessionHandle, StopReason, ToolResult,
+    };
     use rmcp::ServerHandler;
     use rmcp::model::{
         CallToolResponse, ErrorData, ListToolsResult, PaginatedRequestParams, ServerCapabilities,
@@ -553,6 +555,46 @@ mod tests {
         );
         assert_eq!(finished(&rejected), [&ToolResult::Rejected]);
         assert_eq!(rejected.last(), Some(&end(StopReason::EndTurn)));
+    }
+
+    #[tokio::test]
+    async fn a_tool_not_allowed_asks_in_accept_edits_and_runs_in_auto() {
+        let server = MockServer::start().await;
+        let args = r#"{"name": "Safari"}"#;
+        respond(&server, tool_calls(&[("c1", "open_app", args)])).await;
+        respond(&server, reply(&["Opened."])).await;
+        respond(&server, tool_calls(&[("c2", "open_app", args)])).await;
+        respond(&server, reply(&["Opened again."])).await;
+        let mut handle = with_tools(&server, &[]).await;
+        handle.events.recv().await;
+        async fn switch(handle: &mut SessionHandle, mode: PermissionMode) {
+            handle
+                .commands
+                .send(Command::SetMode { mode })
+                .await
+                .unwrap();
+            assert_eq!(
+                handle.events.recv().await,
+                Some(Event::ModeChanged { mode })
+            );
+        }
+
+        switch(&mut handle, PermissionMode::AcceptEdits).await;
+        let edits = prompt_answering(&mut handle, "open safari", Some(true)).await;
+        switch(&mut handle, PermissionMode::Auto).await;
+        let auto = prompt_answering(&mut handle, "again", None).await;
+
+        let asked = |events: &[Event]| {
+            events
+                .iter()
+                .any(|event| matches!(event, Event::ApprovalRequested { .. }))
+        };
+        assert!(asked(&edits), "{edits:?}");
+        assert!(!asked(&auto), "{auto:?}");
+        assert_eq!(
+            finished(&auto),
+            [&ToolResult::Output(r#"opened "Safari""#.into())]
+        );
     }
 
     #[tokio::test]

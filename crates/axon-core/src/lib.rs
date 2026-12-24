@@ -171,6 +171,7 @@ impl SessionFactory for CoreFactory {
                 mcp: Default::default(),
                 cwd,
                 permissions: self.agent.permissions.clone(),
+                mode: self.agent.permissions.mode.into(),
                 max_requests: self.config.max_turn_requests,
                 request_pause: self.config.request_pause,
                 retry_waits: &turn::RETRY_WAITS,
@@ -199,7 +200,7 @@ impl SessionFactory for CoreFactory {
 mod tests {
     use super::*;
     use crate::test_support::{api_url, config, delta, end, prompt, reply, respond, tool_calls};
-    use axon_protocol::{Event, StopReason};
+    use axon_protocol::{Event, PermissionMode, StopReason};
     use wiremock::MockServer;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, ResponseTemplate};
@@ -271,9 +272,14 @@ mod tests {
             handle.events.recv().await,
             Some(Event::ContextLimit { tokens: None })
         );
+        let mode = PermissionMode::Ask;
         assert_eq!(
             prompt(&mut handle, "hi").await,
-            [delta("Hello"), end(StopReason::EndTurn)]
+            [
+                Event::ModeChanged { mode },
+                delta("Hello"),
+                end(StopReason::EndTurn)
+            ]
         );
     }
 
@@ -469,7 +475,7 @@ mod tests {
 
         let events = prompt(&mut handle, "hi").await;
 
-        let Event::Error { message } = &events[0] else {
+        let Event::Error { message } = &events[1] else {
             panic!("{events:?}")
         };
         assert!(message.starts_with("MCP server gone: "), "{message}");

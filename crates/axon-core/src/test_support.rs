@@ -124,6 +124,7 @@ pub(crate) fn agent(server: &MockServer, cwd: &Path) -> Agent {
         mcp: Default::default(),
         cwd,
         permissions: Default::default(),
+        mode: Default::default(),
         max_requests: Some(25),
         request_pause: RequestPause::Fixed(Duration::ZERO),
         retry_waits: &[],
@@ -138,7 +139,7 @@ pub(crate) fn agent(server: &MockServer, cwd: &Path) -> Agent {
 }
 
 /// Start a session with no context limit, saved in a temporary folder, past
-/// its first event and without tool-call progress events, which only
+/// its first event and the mode it starts in, and without tool-call progress events, which only
 /// `turn`'s progress test checks.
 pub(crate) async fn spawn_started(agent: Agent) -> SessionHandle {
     let root = tempfile::tempdir().unwrap();
@@ -260,6 +261,8 @@ async fn spawn_mcp_saving(
     let (tx, events) = mpsc::channel(crate::session::EVENT_BUFFER);
     tokio::spawn(async move {
         let _keep = keep;
+        // The mode the session starts in, told once at the start.
+        let mut mode_told = false;
         loop {
             let event = tokio::select! {
                 _ = tx.closed() => break,
@@ -269,6 +272,7 @@ async fn spawn_mcp_saving(
                 Some(
                     Event::ToolCallStreaming { .. } | Event::ContextUsed { .. } | Event::Usage(_),
                 ) => {}
+                Some(Event::ModeChanged { .. }) if !mode_told => mode_told = true,
                 Some(event) => {
                     if tx.send(event).await.is_err() {
                         break;

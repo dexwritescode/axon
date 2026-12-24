@@ -353,6 +353,8 @@ impl Prompt<'_> {
                 | Event::ToolCallStreaming { .. }
                 | Event::Usage(_)
                 | Event::Paused { .. } => {}
+                // ACP session modes come later.
+                Event::ModeChanged { .. } => {}
             }
         }
     }

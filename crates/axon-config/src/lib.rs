@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use axon_core::{AgentConfig, Backend, McpConfig, ModelConfig, Permissions, RequestPause, Scope};
-use axon_protocol::{McpServer, McpTransport};
+use axon_protocol::{McpServer, McpTransport, PermissionMode};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 
@@ -323,7 +323,8 @@ struct Profile {
     permissions: PermissionsEntry,
 }
 
-/// The `[permissions]` table: rules like `run_command(cargo test*)`.
+/// The `[permissions]` table: rules like `run_command(cargo test*)`, and
+/// the mode a session starts in.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PermissionsEntry {
@@ -331,6 +332,8 @@ struct PermissionsEntry {
     allow: Vec<String>,
     #[serde(default)]
     deny: Vec<String>,
+    #[serde(default)]
+    mode: PermissionMode,
 }
 
 /// An `[mcp_servers.<name>]` entry, as in Claude Code's `mcpServers`: a
@@ -366,7 +369,7 @@ struct ProfileConfig {
 }
 
 /// The profile file `AXON_PROFILE` names, or the default without one.
-fn agent(lookup: impl Fn(&str) -> Option<String>) -> Result<ProfileConfig, ConfigError> {
+fn profile_file(lookup: &impl Fn(&str) -> Option<String>) -> Result<ProfileConfig, ConfigError> {
     let Some(path) = lookup("AXON_PROFILE") else {
         return Ok(ProfileConfig::default());
     };
@@ -377,6 +380,22 @@ fn agent(lookup: impl Fn(&str) -> Option<String>) -> Result<ProfileConfig, Confi
     };
     let text = fs::read_to_string(&path).map_err(|e| error(e.to_string()))?;
     profile(&text, lookup).map_err(error)
+}
+
+/// The profile's settings, with `AXON_PERMISSION_MODE` over its mode.
+fn agent(lookup: impl Fn(&str) -> Option<String>) -> Result<ProfileConfig, ConfigError> {
+    let mode = lookup("AXON_PERMISSION_MODE")
+        .map(|mode| mode.parse())
+        .transpose()
+        .map_err(|e| ConfigError::Invalid {
+            var: "AXON_PERMISSION_MODE",
+            message: format!("{e}"),
+        })?;
+    let mut config = profile_file(&lookup)?;
+    if let Some(mode) = mode {
+        config.agent.permissions.mode = mode;
+    }
+    Ok(config)
 }
 
 /// Parse a profile, checking that it names only built-in tools, and fill
@@ -431,6 +450,7 @@ fn profile(text: &str, lookup: impl Fn(&str) -> Option<String>) -> Result<Profil
     let permissions = Permissions {
         allow: rules(&profile.permissions.allow, "allow")?,
         deny: rules(&profile.permissions.deny, "deny")?,
+        mode: profile.permissions.mode,
     };
     Ok(ProfileConfig {
         agent: AgentConfig {
@@ -1227,6 +1247,40 @@ command = "/bin/other"
         );
         let typo = profile("[permissions]\nalow = []", no_vars).unwrap_err();
         assert!(typo.contains("alow"), "{typo}");
+    }
+
+    #[test]
+    fn the_permission_mode_comes_from_the_profile_and_the_env_var_overrides_it() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join("auto.toml");
+        fs::write(&file, "[permissions]\nmode = 'auto'").unwrap();
+        let path = file.to_str().unwrap().to_string();
+        let mode = |env: Option<&str>, profile: bool| {
+            let (path, env) = (path.clone(), env.map(String::from));
+            agent(move |name| match name {
+                "AXON_PROFILE" if profile => Some(path.clone()),
+                "AXON_PERMISSION_MODE" => env.clone(),
+                _ => None,
+            })
+            .map(|config| config.agent.permissions.mode)
+        };
+        assert_eq!(mode(None, false).unwrap(), PermissionMode::Ask);
+        assert_eq!(mode(None, true).unwrap(), PermissionMode::Auto);
+        assert_eq!(
+            mode(Some("accept-edits"), true).unwrap(),
+            PermissionMode::AcceptEdits
+        );
+        assert_eq!(mode(Some("ask"), true).unwrap(), PermissionMode::Ask);
+        assert_eq!(
+            mode(Some("yolo"), false).unwrap_err().to_string(),
+            "AXON_PERMISSION_MODE: unknown permission mode \"yolo\"; \
+             expected one of ask, accept-edits, auto"
+        );
+        let bad = profile("[permissions]\nmode = 'yolo'", no_vars).unwrap_err();
+        assert!(
+            bad.contains("yolo") && bad.contains("accept-edits"),
+            "{bad}"
+        );
     }
 
     #[test]

@@ -30,6 +30,10 @@ pub enum Command {
     /// particular attention to `focus` if given. Runs like a turn: `Compacted`
     /// or an `Error`, then `ContextUsed` and `TurnEnded`. Refused during a turn.
     Compact { focus: Option<String> },
+    /// Switch the session to `mode`, between turns or during one: calls
+    /// decided from now on use it, while a call already asking the user
+    /// keeps waiting. Answered with `ModeChanged`.
+    SetMode { mode: PermissionMode },
 }
 
 impl Command {
@@ -62,6 +66,9 @@ pub enum Event {
     /// The history was replaced by the model's summary of it, before the
     /// turn: about `before` tokens, then `after` (estimated).
     Compacted { before: u64, after: u64 },
+    /// The session's permission mode is now `mode`: sent after
+    /// `ContextUsed` when the session starts, and for each `SetMode`.
+    ModeChanged { mode: PermissionMode },
     /// A piece of the model's reply, in order.
     TextDelta { text: String },
     /// A piece of the model's reasoning before it replies; not part of the reply.
@@ -223,6 +230,53 @@ pub enum Exit {
     Cancelled,
 }
 
+/// What a tool call that no rule decides does: run, or ask the user first.
+/// Deny rules refuse a call in every mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PermissionMode {
+    /// Every file edit, command and MCP call asks, unless allowed.
+    #[default]
+    Ask,
+    /// File edits run; commands and MCP calls ask, unless allowed.
+    AcceptEdits,
+    /// Everything runs, unless denied.
+    Auto,
+}
+
+impl PermissionMode {
+    /// The names `from_str` accepts, which `Display` shows.
+    pub const NAMES: [&str; 3] = ["ask", "accept-edits", "auto"];
+    const ALL: [Self; 3] = [Self::Ask, Self::AcceptEdits, Self::Auto];
+}
+
+impl std::fmt::Display for PermissionMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let index = Self::ALL
+            .iter()
+            .position(|mode| mode == self)
+            .expect("every mode");
+        f.write_str(Self::NAMES[index])
+    }
+}
+
+/// A permission mode that isn't one of `PermissionMode::NAMES`.
+#[derive(Debug, thiserror::Error)]
+#[error("unknown permission mode {0:?}; expected one of {names}", names = PermissionMode::NAMES.join(", "))]
+pub struct UnknownPermissionMode(String);
+
+impl std::str::FromStr for PermissionMode {
+    type Err = UnknownPermissionMode;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        Self::NAMES
+            .iter()
+            .position(|known| *known == name)
+            .map(|index| Self::ALL[index])
+            .ok_or_else(|| UnknownPermissionMode(name.into()))
+    }
+}
+
 /// Why a turn ended.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -348,6 +402,20 @@ mod tests {
     }
 
     #[test]
+    fn a_permission_mode_reads_and_shows_as_its_name() {
+        for name in PermissionMode::NAMES {
+            let mode: PermissionMode = name.parse().unwrap();
+            assert_eq!(mode.to_string(), name);
+            same(mode, json!(name));
+        }
+        let err = "yolo".parse::<PermissionMode>().unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "unknown permission mode \"yolo\"; expected one of ask, accept-edits, auto"
+        );
+    }
+
+    #[test]
     fn events_serialize_with_explicit_names() {
         let text = || "hi".to_string();
         same(
@@ -364,6 +432,12 @@ mod tests {
                 after: 400,
             },
             json!({"type": "compacted", "before": 6000, "after": 400}),
+        );
+        same(
+            Event::ModeChanged {
+                mode: PermissionMode::AcceptEdits,
+            },
+            json!({"type": "mode_changed", "mode": "accept-edits"}),
         );
         same(
             Event::TextDelta { text: text() },

@@ -31,7 +31,7 @@ Every field is optional.
 | `mcp_servers` | MCP servers every session with this profile connects to, by name; see below |
 | `mcp_exclude_scopes` | Scopes whose [MCP servers](mcp.md) this profile's sessions leave out: `"user"`, `"local"` |
 | `instructions_exclude_scopes` | `["user"]` leaves out the [user's instructions](configuration.md#user-instructions), `~/.axon/AGENTS.md` |
-| `permissions` | Rules for which file writes and commands run or are refused without asking; see below |
+| `permissions` | Rules for which file writes and commands run or are refused without asking, and the mode for the rest; see below |
 
 The built-in tools are `read_file`, `list_dir`, `grep`, `find`, `write_file`, `edit_file`, `run_command`, `update_plan` and `ask_user`. `command_output` and `stop_command` come with `run_command`: they show a [background command](acp.md#background-commands)'s output and stop one. `ask_user` lets the model ask the user a question mid-turn and get the answer back; see [Questions](tui.md#questions) in the TUI. Over ACP it's a form the editor shows ([ACP](acp.md#questions)); in evals the model always gets "The user didn't answer." `update_plan` keeps the model's [plan](plan.md).
 
@@ -73,7 +73,7 @@ A stdio server's stderr is dropped, so it can't draw over the TUI.
 
 ## Permissions
 
-Every file write and command asks first. The `[permissions]` table lets some run without asking and refuses others outright:
+By default every file write and command asks first ([modes](#permission-modes) change that). The `[permissions]` table lets some run without asking and refuses others outright:
 
 ```toml
 [permissions]
@@ -94,9 +94,33 @@ Rules are a guard against mistakes, not a sandbox. A model can run the same thin
 
 Deny rules also apply in [evals](evals.md), which approve everything else.
 
+### Permission modes
+
+What a call that no rule decides does depends on the session's mode:
+
+| Mode | File writes and edits | Commands | MCP tools |
+| --- | --- | --- | --- |
+| `ask` (default) | ask | ask | ask, unless the server's `allow` lists them |
+| `accept-edits` | run | ask | as in `ask` |
+| `auto` | run | run | run |
+
+```toml
+[permissions]
+mode = "auto"
+deny = ["run_command(git push*)", "run_command(sudo *)"]
+```
+
+`AXON_PERMISSION_MODE` overrides the profile's mode, for one run: `AXON_PERMISSION_MODE=auto axon`. A resumed session starts in the configured mode, not the one it ended in.
+
+Deny rules refuse a call in every mode, `auto` too. A command whose text doesn't show what it runs gets no help from allow rules, but the mode still applies: it asks in `ask` and `accept-edits`, and runs in `auto`. File writes and edits stay inside the working folder in every mode.
+
+A frontend can switch the mode during a session, even in the middle of a turn: the calls decided from then on use the new mode, while a call already asking keeps waiting for its answer.
+
+`auto` with deny rules is meant for unattended work in a repository you can reset, not for a machine you can't: the deny list is a guard, not a sandbox.
+
 ## Errors
 
-Axon stops with an error if the profile can't be read or parsed, names an unknown field or built-in tool, has a permission rule that isn't valid or names a tool other than `run_command`, `write_file` or `edit_file`, leaves out a scope other than `user` or `local`, gives a server a field of the other type or a `url` that isn't `http://` or `https://`, or uses a `${VAR}` that's unset (or empty) and has no default.
+Axon stops with an error if the profile can't be read or parsed, names an unknown field or built-in tool, has a permission rule that isn't valid or names a tool other than `run_command`, `write_file` or `edit_file`, has a permission `mode` other than `ask`, `accept-edits` or `auto`, leaves out a scope other than `user` or `local`, gives a server a field of the other type or a `url` that isn't `http://` or `https://`, or uses a `${VAR}` that's unset (or empty) and has no default.
 
 A server's tools are known only once Axon connects to it. So a server that fails to start or can't be reached, a header that isn't valid, or an `allow` entry its server doesn't list, is reported as an error when a session starts, not when Axon starts.
 

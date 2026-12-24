@@ -5,17 +5,27 @@
 use std::fmt;
 use std::str::FromStr;
 
-use axon_protocol::Change;
+use axon_protocol::{Change, PermissionMode};
 use globset::{Glob, GlobBuilder, GlobMatcher};
 
 /// The tools a rule can name: the ones that ask.
 const RULED: [&str; 3] = ["run_command", "write_file", "edit_file"];
 
-/// A profile's allow and deny rules.
+/// A profile's allow and deny rules, and the mode a session starts in.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Permissions {
     pub allow: Vec<Rule>,
     pub deny: Vec<Rule>,
+    pub mode: PermissionMode,
+}
+
+/// Whether `mode` runs `change` without asking, when no rule decides it.
+pub(crate) fn runs_unasked(mode: PermissionMode, change: &Change) -> bool {
+    match mode {
+        PermissionMode::Ask => false,
+        PermissionMode::AcceptEdits => matches!(change, Change::WriteFile { .. }),
+        PermissionMode::Auto => true,
+    }
 }
 
 /// What the rules say about a call.
@@ -265,6 +275,23 @@ fn runs_text(part: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn each_mode_runs_what_no_rule_decides_or_asks() {
+        let write = Change::WriteFile {
+            path: "a.txt".into(),
+            old_text: None,
+            new_text: "A".into(),
+        };
+        let call = Change::CallTool {
+            tool: "open_app".into(),
+            args: "{}".into(),
+        };
+        let runs = |mode| [&write, &command("ls"), &call].map(|change| runs_unasked(mode, change));
+        assert_eq!(runs(PermissionMode::Ask), [false, false, false]);
+        assert_eq!(runs(PermissionMode::AcceptEdits), [true, false, false]);
+        assert_eq!(runs(PermissionMode::Auto), [true, true, true]);
+    }
+
     fn rules(texts: &[&str]) -> Vec<Rule> {
         texts.iter().map(|text| text.parse().unwrap()).collect()
     }
@@ -273,6 +300,7 @@ mod tests {
         Permissions {
             allow: rules(allow),
             deny: rules(deny),
+            ..Permissions::default()
         }
     }
 

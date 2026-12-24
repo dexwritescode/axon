@@ -13,7 +13,7 @@ use async_openai::types::chat::{
     ChatCompletionRequestToolMessageArgs, ChatCompletionRequestUserMessage, ChatCompletionTools,
     FunctionCall,
 };
-use axon_protocol::{Change, Event, Exit, Step, StopReason, ToolResult, Usage};
+use axon_protocol::{Change, Event, Exit, PermissionMode, Step, StopReason, ToolResult, Usage};
 use futures::StreamExt;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -25,7 +25,7 @@ use crate::context::Context;
 use crate::mcp::Mcp;
 use crate::message::Message;
 use crate::model::{Delta, ModelClient, RequestPause, ServerError, ToolCall, ToolCalls};
-use crate::permissions::{Decision, Permissions};
+use crate::permissions::{Decision, Permissions, runs_unasked};
 use crate::tools::{self, Action, Printed, Seen};
 
 const CANCELLED: &str = "cancelled by user";
@@ -72,6 +72,8 @@ pub(crate) struct Agent {
     pub(crate) mcp: Mcp,
     /// Which file writes and commands run or are refused without asking.
     pub(crate) permissions: Permissions,
+    /// What calls no rule decides do; starts as `permissions.mode`.
+    pub(crate) mode: Mutex<PermissionMode>,
     /// Model requests per prompt before the turn stops; `None` means no
     /// limit.
     pub(crate) max_requests: Option<usize>,
@@ -574,9 +576,17 @@ impl Agent {
         Ok(outcome)
     }
 
+    /// Switch to `mode` for the calls decided from now on; the event that
+    /// tells the frontend.
+    pub(crate) fn set_mode(&self, mode: PermissionMode) -> Event {
+        *self.mode.lock().expect("mode lock") = mode;
+        Event::ModeChanged { mode }
+    }
+
     /// Whether the call to `tool` making `change` may run: the deny rules
-    /// refuse it, the allow rules let it run, and otherwise the user is
-    /// asked. Not running, how it ended.
+    /// refuse it, the allow rules (and an MCP server's `allow`) let it run,
+    /// and otherwise the session's mode runs it or asks the user, as it is
+    /// when the call comes up. Not running, how it ended.
     async fn permit(
         &self,
         tool: &str,
@@ -584,11 +594,13 @@ impl Agent {
         asking: &mut Asking<'_>,
         events: &mpsc::Sender<Event>,
     ) -> Result<Result<(), Outcome>> {
+        let mode = *self.mode.lock().expect("mode lock");
         Ok(match self.permissions.decide(tool, &change) {
             Decision::Deny(rule) => Err(Outcome::failed(format!(
                 "denied by the rule {rule}; it won't run, so do it another way or ask the user"
             ))),
             Decision::Allow => Ok(()),
+            Decision::Ask if self.mcp.allows(tool) || runs_unasked(mode, &change) => Ok(()),
             Decision::Ask => match asking.ask(change, events).await? {
                 Some(UserReply::Approve) => Ok(()),
                 answer => Err(Outcome::not_approved(answer)),
@@ -596,22 +608,19 @@ impl Agent {
         })
     }
 
-    /// Run a call to an MCP tool, asking first unless its server's `allow` lists it.
+    /// Run a call to an MCP tool, once `permit` lets it.
     async fn run_mcp(
         &self,
         call: &ToolCall,
         events: &mpsc::Sender<Event>,
         asking: &mut Asking<'_>,
     ) -> Result<Outcome> {
-        if !self.mcp.allows(&call.name) {
-            let change = Change::CallTool {
-                tool: call.name.clone(),
-                args: call.args.clone(),
-            };
-            let answer = asking.ask(change, events).await?;
-            if !matches!(answer, Some(UserReply::Approve)) {
-                return Ok(Outcome::not_approved(answer));
-            }
+        let change = Change::CallTool {
+            tool: call.name.clone(),
+            args: call.args.clone(),
+        };
+        if let Err(outcome) = self.permit(&call.name, change, asking, events).await? {
+            return Ok(outcome);
         }
         Ok(tokio::select! {
             biased;
@@ -1333,7 +1342,8 @@ mod tests {
             store,
             Default::default(),
         );
-        // ContextLimit and ContextUsed.
+        // ContextLimit, ContextUsed and ModeChanged.
+        handle.events.recv().await;
         handle.events.recv().await;
         handle.events.recv().await;
         handle
@@ -1925,6 +1935,7 @@ mod tests {
             permissions: Permissions {
                 allow: vec![rule("write_file(docs/**)")],
                 deny: vec![rule("write_file(.env)")],
+                ..Permissions::default()
             },
             ..agent(&server, dir.path())
         };
@@ -1954,6 +1965,128 @@ mod tests {
         assert!(!dir.path().join(".env").exists());
     }
 
+    /// The tool calls that asked, by name.
+    fn asked_for(events: &[Event]) -> Vec<&str> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                Event::ApprovalRequested { change, .. } => Some(match change {
+                    Change::WriteFile { .. } => "write",
+                    Change::RunCommand { .. } => "command",
+                    Change::CallTool { .. } => "mcp",
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn each_mode_runs_or_asks_edits_and_commands_and_deny_wins_in_auto() {
+        let cases = [
+            (PermissionMode::Ask, vec!["write", "command"]),
+            (PermissionMode::AcceptEdits, vec!["command"]),
+            (PermissionMode::Auto, vec![]),
+        ];
+        for (mode, expected) in cases {
+            let server = MockServer::start().await;
+            let dir = TempDir::new().unwrap();
+            let agent = Agent {
+                permissions: Permissions {
+                    deny: vec!["run_command(git push*)".parse().unwrap()],
+                    ..Permissions::default()
+                },
+                mode: mode.into(),
+                ..agent(&server, dir.path())
+            };
+            let mut handle = spawn_started(agent).await;
+            respond(
+                &server,
+                tool_calls(&[
+                    ("c1", "write_file", r#"{"path":"a.txt","content":"A"}"#),
+                    ("c2", "run_command", r#"{"command":"touch ran"}"#),
+                    ("c3", "run_command", r#"{"command":"git push"}"#),
+                ]),
+            )
+            .await;
+            respond(&server, reply(&["Done."])).await;
+
+            let events = prompt_answering(&mut handle, "go", Some(true)).await;
+
+            assert_eq!(asked_for(&events), expected, "{mode}: {events:?}");
+            assert!(dir.path().join("a.txt").exists(), "{mode}");
+            assert!(dir.path().join("ran").exists(), "{mode}");
+            let denied = events.iter().any(|event| {
+                matches!(
+                    event,
+                    Event::ToolCallFinished { id: 3, result: ToolResult::Failed(error) }
+                        if error.contains("denied by the rule run_command(git push*)")
+                )
+            });
+            assert!(denied, "{mode}: {events:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_mode_switched_mid_turn_leaves_the_asking_call_waiting_and_runs_the_queued_ones() {
+        let server = MockServer::start().await;
+        let dir = TempDir::new().unwrap();
+        let mut handle = spawn_started(agent(&server, dir.path())).await;
+        respond(
+            &server,
+            tool_calls(&[
+                ("c1", "run_command", r#"{"command":"touch one"}"#),
+                ("c2", "run_command", r#"{"command":"touch two"}"#),
+            ]),
+        )
+        .await;
+        respond(&server, reply(&["Done."])).await;
+        respond(
+            &server,
+            tool_calls(&[("c3", "run_command", r#"{"command":"touch three"}"#)]),
+        )
+        .await;
+        respond(&server, reply(&["Done again."])).await;
+
+        // On screen: the first call; then the switch; only then the answer.
+        let mut waiting = None;
+        let events = prompt_replying(&mut handle, "go", |event| match event {
+            Event::ApprovalRequested { id, .. } => {
+                waiting = Some(*id);
+                let mode = PermissionMode::Auto;
+                vec![Command::SetMode { mode }]
+            }
+            Event::ModeChanged { .. } => vec![Command::Approval {
+                id: waiting.expect("asked first"),
+                approve: true,
+                reason: None,
+            }],
+            _ => vec![],
+        })
+        .await;
+
+        assert_eq!(asked_for(&events), ["command"], "{events:?}");
+        let mode = PermissionMode::Auto;
+        assert!(events.contains(&Event::ModeChanged { mode }), "{events:?}");
+        assert!(dir.path().join("one").exists());
+        assert!(dir.path().join("two").exists());
+
+        // Between turns: back to asking, for the next turn's call.
+        let mode = PermissionMode::Ask;
+        handle
+            .commands
+            .send(Command::SetMode { mode })
+            .await
+            .unwrap();
+        assert_eq!(
+            handle.events.recv().await,
+            Some(Event::ModeChanged { mode })
+        );
+        let events = prompt_answering(&mut handle, "again", Some(true)).await;
+        assert_eq!(asked_for(&events), ["command"], "{events:?}");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn rules_run_or_refuse_a_command_without_asking_and_the_rest_asks() {
@@ -1964,6 +2097,7 @@ mod tests {
             permissions: Permissions {
                 allow: vec![rule("run_command(echo hi*)")],
                 deny: vec![rule("run_command(git push*)")],
+                ..Permissions::default()
             },
             ..agent(&server, dir.path())
         };
