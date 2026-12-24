@@ -25,6 +25,7 @@ use crate::context::Context;
 use crate::mcp::Mcp;
 use crate::message::Message;
 use crate::model::{Delta, ModelClient, RequestPause, ServerError, ToolCall, ToolCalls};
+use crate::permissions::{Decision, Permissions};
 use crate::tools::{self, Action, Printed, Seen};
 
 const CANCELLED: &str = "cancelled by user";
@@ -69,6 +70,8 @@ pub(crate) struct Agent {
     pub(crate) tools: Vec<ChatCompletionTools>,
     /// Runs the offered tools that come from MCP servers.
     pub(crate) mcp: Mcp,
+    /// Which file writes and commands run or are refused without asking.
+    pub(crate) permissions: Permissions,
     /// Model requests per prompt before the turn stops; `None` means no
     /// limit.
     pub(crate) max_requests: Option<usize>,
@@ -491,8 +494,11 @@ impl Agent {
                     let checked = write.check(&self.seen.lock().expect("seen lock"));
                     match checked {
                         Err(error) => Outcome::failed(error),
-                        Ok(()) => match asking.ask(write.change(), events).await? {
-                            Some(UserReply::Approve) => {
+                        Ok(()) => match self
+                            .permit(&call.name, write.change(), &mut asking, events)
+                            .await?
+                        {
+                            Ok(()) => {
                                 let seen = write.seen_after();
                                 match tokio::task::spawn_blocking(move || write.apply()).await? {
                                     Ok(output) => {
@@ -502,32 +508,38 @@ impl Agent {
                                     Err(error) => Outcome::failed(error),
                                 }
                             }
-                            answer => Outcome::not_approved(answer),
+                            Err(outcome) => outcome,
                         },
                     }
                 }
                 Ok(Action::Run(run)) if run.background() => {
-                    match asking.ask(run.change(), events).await? {
-                        Some(UserReply::Approve) => {
-                            match self.background.start(&run, &self.cwd, id) {
-                                Ok(number) => Outcome::output(format!(
-                                    "Started in the background as command {number}. See its output \
+                    match self
+                        .permit(&call.name, run.change(), &mut asking, events)
+                        .await?
+                    {
+                        Ok(()) => match self.background.start(&run, &self.cwd, id) {
+                            Ok(number) => Outcome::output(format!(
+                                "Started in the background as command {number}. See its output \
                                  with command_output; you'll be told when it ends, unless you \
                                  stop it with stop_command."
-                                )),
-                                Err(error) => Outcome::failed(error),
-                            }
-                        }
-                        answer => Outcome::not_approved(answer),
+                            )),
+                            Err(error) => Outcome::failed(error),
+                        },
+                        Err(outcome) => outcome,
                     }
                 }
-                Ok(Action::Run(run)) => match asking.ask(run.change(), events).await? {
-                    Some(UserReply::Approve) => match run.execute(&self.cwd, asking.cancel).await {
-                        Ok((printed, exit)) => Outcome::command(printed, exit),
-                        Err(error) => Outcome::failed(error),
-                    },
-                    answer => Outcome::not_approved(answer),
-                },
+                Ok(Action::Run(run)) => {
+                    match self
+                        .permit(&call.name, run.change(), &mut asking, events)
+                        .await?
+                    {
+                        Ok(()) => match run.execute(&self.cwd, asking.cancel).await {
+                            Ok((printed, exit)) => Outcome::command(printed, exit),
+                            Err(error) => Outcome::failed(error),
+                        },
+                        Err(outcome) => outcome,
+                    }
+                }
                 Ok(Action::CommandOutput { id, from }) => match self.background.output(id, from) {
                     Ok(output) => Outcome::output(output),
                     Err(error) => Outcome::failed(error),
@@ -560,6 +572,28 @@ impl Agent {
             })
             .await?;
         Ok(outcome)
+    }
+
+    /// Whether the call to `tool` making `change` may run: the deny rules
+    /// refuse it, the allow rules let it run, and otherwise the user is
+    /// asked. Not running, how it ended.
+    async fn permit(
+        &self,
+        tool: &str,
+        change: Change,
+        asking: &mut Asking<'_>,
+        events: &mpsc::Sender<Event>,
+    ) -> Result<Result<(), Outcome>> {
+        Ok(match self.permissions.decide(tool, &change) {
+            Decision::Deny(rule) => Err(Outcome::failed(format!(
+                "denied by the rule {rule}; it won't run, so do it another way or ask the user"
+            ))),
+            Decision::Allow => Ok(()),
+            Decision::Ask => match asking.ask(change, events).await? {
+                Some(UserReply::Approve) => Ok(()),
+                answer => Err(Outcome::not_approved(answer)),
+            },
+        })
     }
 
     /// Run a call to an MCP tool, asking first unless its server's `allow` lists it.
@@ -1880,6 +1914,95 @@ mod tests {
             format!("{REJECTED}: use the shorter name")
         );
         assert_eq!(sent[1][3]["content"], SKIPPED);
+    }
+
+    #[tokio::test]
+    async fn rules_write_or_refuse_a_file_without_asking() {
+        let server = MockServer::start().await;
+        let dir = TempDir::new().unwrap();
+        let rule = |text: &str| text.parse().unwrap();
+        let agent = Agent {
+            permissions: Permissions {
+                allow: vec![rule("write_file(docs/**)")],
+                deny: vec![rule("write_file(.env)")],
+            },
+            ..agent(&server, dir.path())
+        };
+        let mut handle = spawn_started(agent).await;
+        respond(
+            &server,
+            tool_calls(&[
+                ("c1", "write_file", r#"{"path":"docs/a.md","content":"A"}"#),
+                ("c2", "write_file", r#"{"path":".env","content":"KEY=1"}"#),
+            ]),
+        )
+        .await;
+        respond(&server, reply(&["Done."])).await;
+
+        let events = prompt_answering(&mut handle, "go", Some(true)).await;
+
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::ApprovalRequested { .. })),
+            "{events:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("docs/a.md")).unwrap(),
+            "A"
+        );
+        assert!(!dir.path().join(".env").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rules_run_or_refuse_a_command_without_asking_and_the_rest_asks() {
+        let server = MockServer::start().await;
+        let dir = TempDir::new().unwrap();
+        let rule = |text: &str| text.parse().unwrap();
+        let agent = Agent {
+            permissions: Permissions {
+                allow: vec![rule("run_command(echo hi*)")],
+                deny: vec![rule("run_command(git push*)")],
+            },
+            ..agent(&server, dir.path())
+        };
+        let mut handle = spawn_started(agent).await;
+        respond(
+            &server,
+            tool_calls(&[
+                ("c1", "run_command", r#"{"command":"echo hi"}"#),
+                ("c2", "run_command", r#"{"command":"git push"}"#),
+                ("c3", "run_command", r#"{"command":"echo there"}"#),
+            ]),
+        )
+        .await;
+        respond(&server, reply(&["Done."])).await;
+
+        let events = prompt_answering(&mut handle, "go", Some(true)).await;
+
+        let asked: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::ApprovalRequested {
+                    change: Change::RunCommand { command, .. },
+                    ..
+                } => Some(command.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asked, ["echo there"]);
+        let sent = &sent_messages(&server).await;
+        let results: Vec<&str> = (2..5)
+            .map(|i| sent[1][i]["content"].as_str().unwrap())
+            .collect();
+        assert!(results[0].contains("hi"), "{results:?}");
+        assert_eq!(
+            results[1],
+            "error: denied by the rule run_command(git push*); it won't run, \
+             so do it another way or ask the user"
+        );
+        assert!(results[2].contains("there"), "{results:?}");
     }
 
     #[cfg(unix)]

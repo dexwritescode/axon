@@ -123,6 +123,7 @@ pub(crate) fn agent(server: &MockServer, cwd: &Path) -> Agent {
         tools: crate::tools::schemas(),
         mcp: Default::default(),
         cwd,
+        permissions: Default::default(),
         max_requests: Some(25),
         request_pause: RequestPause::Fixed(Duration::ZERO),
         retry_waits: &[],
