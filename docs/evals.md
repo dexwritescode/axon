@@ -3,12 +3,12 @@
 `axon-eval` runs coding tasks through Axon on the configured model and checks the results.
 
 ```sh
-cargo run -p axon-eval -- evals/tasks evals/runs/NAME [--runs N]
+cargo run -p axon-eval -- evals/tasks evals/runs/NAME [--runs N] [--turn-minutes N]
 ```
 
 It runs each task in the folder `N` times (default once), one run at a time, and approves every tool call. It uses the same [configuration](configuration.md) as Axon. A pass-rate summary prints at the end.
 
-A run's turn is cancelled after 30 minutes. Axon has no per-turn request limit by default; set `AXON_MAX_TURN_REQUESTS` to bound a run's requests and cost as well.
+A run's turn is cancelled after 30 minutes, or after `--turn-minutes`. Axon has no per-turn request limit by default; set `AXON_MAX_TURN_REQUESTS` to bound a run's requests and cost as well.
 
 ## Task sets
 
