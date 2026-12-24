@@ -12,6 +12,7 @@ mod live;
 mod mcp;
 mod message;
 mod model;
+mod permissions;
 mod prompt;
 mod session;
 mod store;
@@ -34,6 +35,7 @@ pub use backend::{
     UnknownReasoningHistory,
 };
 pub use model::{ModelConfig, RequestPause};
+pub use permissions::{BadRule, Permissions, Rule};
 
 /// How long context discovery waits for the server before the session starts without it.
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -48,6 +50,8 @@ pub struct AgentConfig {
     /// The user's own instructions, `~/.axon/AGENTS.md`, added after the
     /// system prompt and before the project's; None adds none.
     pub user_instructions: Option<PathBuf>,
+    /// Which file writes and commands run or are refused without asking.
+    pub permissions: Permissions,
 }
 
 /// Where a configured MCP server comes from. Of servers with the same name
@@ -166,6 +170,7 @@ impl SessionFactory for CoreFactory {
                 tools,
                 mcp: Default::default(),
                 cwd,
+                permissions: self.agent.permissions.clone(),
                 max_requests: self.config.max_turn_requests,
                 request_pause: self.config.request_pause,
                 retry_waits: &turn::RETRY_WAITS,

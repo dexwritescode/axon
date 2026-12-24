@@ -10,7 +10,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use axon_core::{AgentConfig, Backend, McpConfig, ModelConfig, RequestPause, Scope};
+use axon_core::{AgentConfig, Backend, McpConfig, ModelConfig, Permissions, RequestPause, Scope};
 use axon_protocol::{McpServer, McpTransport};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
@@ -319,6 +319,18 @@ struct Profile {
     mcp_exclude_scopes: Vec<String>,
     #[serde(default)]
     instructions_exclude_scopes: Vec<String>,
+    #[serde(default)]
+    permissions: PermissionsEntry,
+}
+
+/// The `[permissions]` table: rules like `run_command(cargo test*)`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PermissionsEntry {
+    #[serde(default)]
+    allow: Vec<String>,
+    #[serde(default)]
+    deny: Vec<String>,
 }
 
 /// An `[mcp_servers.<name>]` entry, as in Claude Code's `mcpServers`: a
@@ -411,11 +423,21 @@ fn profile(text: &str, lookup: impl Fn(&str) -> Option<String>) -> Result<Profil
             "instructions_exclude_scopes: {name} can't be left out; only user can"
         ));
     }
+    let rules = |list: &[String], key: &str| {
+        list.iter()
+            .map(|rule| rule.parse().map_err(|e| format!("permissions.{key}: {e}")))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let permissions = Permissions {
+        allow: rules(&profile.permissions.allow, "allow")?,
+        deny: rules(&profile.permissions.deny, "deny")?,
+    };
     Ok(ProfileConfig {
         agent: AgentConfig {
             system_prompt: profile.system_prompt,
             tools: profile.tools,
             user_instructions: None,
+            permissions,
         },
         mcp_servers,
         mcp_exclude_scopes,
@@ -1181,6 +1203,30 @@ command = "/bin/other"
             profile("instructions_exclude_scopes = ['project']", no_vars),
             Err("instructions_exclude_scopes: project can't be left out; only user can".into())
         );
+    }
+
+    #[test]
+    fn a_profiles_permissions_are_read_and_a_bad_rule_is_an_error() {
+        let read = profile(
+            "[permissions]\nallow = ['run_command(cargo test*)']\ndeny = ['run_command(git push*)']",
+            no_vars,
+        )
+        .unwrap()
+        .agent
+        .permissions;
+        assert_eq!(read.allow, ["run_command(cargo test*)".parse().unwrap()]);
+        assert_eq!(read.deny, ["run_command(git push*)".parse().unwrap()]);
+
+        assert_eq!(
+            profile("[permissions]\ndeny = ['read_file']", no_vars),
+            Err(
+                "permissions.deny: read_file: rules can name only the tools that ask: \
+                 run_command, write_file, edit_file"
+                    .into()
+            )
+        );
+        let typo = profile("[permissions]\nalow = []", no_vars).unwrap_err();
+        assert!(typo.contains("alow"), "{typo}");
     }
 
     #[test]

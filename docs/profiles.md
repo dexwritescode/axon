@@ -31,6 +31,7 @@ Every field is optional.
 | `mcp_servers` | MCP servers every session with this profile connects to, by name; see below |
 | `mcp_exclude_scopes` | Scopes whose [MCP servers](mcp.md) this profile's sessions leave out: `"user"`, `"local"` |
 | `instructions_exclude_scopes` | `["user"]` leaves out the [user's instructions](configuration.md#user-instructions), `~/.axon/AGENTS.md` |
+| `permissions` | Rules for which file writes and commands run or are refused without asking; see below |
 
 The built-in tools are `read_file`, `list_dir`, `grep`, `find`, `write_file`, `edit_file`, `run_command`, `update_plan` and `ask_user`. `command_output` and `stop_command` come with `run_command`: they show a [background command](acp.md#background-commands)'s output and stop one. `ask_user` lets the model ask the user a question mid-turn and get the answer back; see [Questions](tui.md#questions) in the TUI. Over ACP it's a form the editor shows ([ACP](acp.md#questions)); in evals the model always gets "The user didn't answer." `update_plan` keeps the model's [plan](plan.md).
 
@@ -70,9 +71,32 @@ Only the two forms above are filled in: `${...}` can't nest, and a literal `${` 
 
 A stdio server's stderr is dropped, so it can't draw over the TUI.
 
+## Permissions
+
+Every file write and command asks first. The `[permissions]` table lets some run without asking and refuses others outright:
+
+```toml
+[permissions]
+allow = ["run_command(cargo test*)", "run_command(git status)", "write_file(docs/**)"]
+deny  = ["run_command(git push*)", "run_command(sudo *)"]
+```
+
+A rule is a tool that asks (`run_command`, `write_file` or `edit_file`) with an optional pattern in brackets; without one it matches every call of that tool.
+
+- A command pattern matches the whole command, `*` matching anything: `cargo test*` matches `cargo test -p core`.
+- A path pattern matches the path relative to the working folder: `*` stays within a folder, `**` crosses folders. `write_file` and `edit_file` rules are separate.
+
+Deny rules come first, then allow rules; a call neither decides asks. A denied call doesn't run: the model is told which rule refused it and the turn goes on.
+
+A command is split into the commands it runs, on `&&`, `||`, `;`, `|`, `&` and new lines (not inside quotes). It's allowed only if every one of them matches an allow rule, and denied if any matches a deny rule. A command whose text doesn't show what it runs is never allowed by a rule, so it asks: one with `$`, backticks, a redirection into or out of a file (`2>&1` is fine), brackets, an unclosed quote, or a program that runs text as a command (`sh -c`, `eval`, `xargs`...). Deny rules still check the parts they can read.
+
+Rules are a guard against mistakes, not a sandbox. A model can run the same thing in a way no pattern sees: a script it writes and runs, a variable, an alias. Anything that must never happen needs a boundary outside the model's reach.
+
+Deny rules also apply in [evals](evals.md), which approve everything else.
+
 ## Errors
 
-Axon stops with an error if the profile can't be read or parsed, names an unknown field or built-in tool, leaves out a scope other than `user` or `local`, gives a server a field of the other type or a `url` that isn't `http://` or `https://`, or uses a `${VAR}` that's unset (or empty) and has no default.
+Axon stops with an error if the profile can't be read or parsed, names an unknown field or built-in tool, has a permission rule that isn't valid or names a tool other than `run_command`, `write_file` or `edit_file`, leaves out a scope other than `user` or `local`, gives a server a field of the other type or a `url` that isn't `http://` or `https://`, or uses a `${VAR}` that's unset (or empty) and has no default.
 
 A server's tools are known only once Axon connects to it. So a server that fails to start or can't be reached, a header that isn't valid, or an `allow` entry its server doesn't list, is reported as an error when a session starts, not when Axon starts.
 
