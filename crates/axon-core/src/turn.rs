@@ -624,7 +624,7 @@ impl Agent {
                     background: false,
                 }) => {
                     let agent = self.for_subagent();
-                    let shown = Shown::Turn(events);
+                    let shown = Shown::Turn { call: id, events };
                     match subagents::run(&agent, &task, asking.cancel, asking.answers, shown).await
                     {
                         _ if asking.cancel.is_cancelled() => Outcome::cancelled(),

@@ -16,7 +16,7 @@ use ratatui::{
     widgets::{Paragraph, Wrap},
 };
 
-use crate::app::{Activity, App, Committed, Finished, Turn, View};
+use crate::app::{Activity, App, Committed, Finished, Subagent, Turn, View};
 use crate::prompt::{Piece, Prompt};
 use crate::{diff, theme};
 
@@ -248,15 +248,24 @@ pub(crate) fn screen(frame: &mut Frame, app: &App, history: &[Committed]) -> Vie
     };
     // The status line and the separator above it, unless the rows above
     // need the room: a gap, the activity, a separator and the input.
-    let fits = usize::from(area.height) >= 3 + input.len() + 2;
+    let mut room = usize::from(area.height).saturating_sub(3 + input.len());
+    let fits = room >= 2;
     let shown = !app.settings.status_line.is_empty() || app.mode != PermissionMode::Ask;
     let status_rows = match fits && shown {
         true => 2,
         false => 0,
     };
+    room -= usize::from(status_rows);
+    let subagents: Vec<Line> = app
+        .subagents
+        .iter()
+        .take(room)
+        .map(|(id, subagent)| running(*id, subagent))
+        .collect();
     let [
         history_area,
         _,
+        subagents_area,
         activity_area,
         separator_area,
         input_area,
@@ -264,6 +273,7 @@ pub(crate) fn screen(frame: &mut Frame, app: &App, history: &[Committed]) -> Vie
     ] = Layout::vertical([
         Constraint::Fill(1),
         Constraint::Length(1),
+        Constraint::Length(subagents.len() as u16),
         // Always there, so the history doesn't move when a turn starts or ends.
         Constraint::Length(1),
         Constraint::Length(1),
@@ -277,6 +287,7 @@ pub(crate) fn screen(frame: &mut Frame, app: &App, history: &[Committed]) -> Vie
         input_top,
         ..history_pane(frame, history_area, app, history)
     };
+    frame.render_widget(Paragraph::new(subagents), subagents_area);
     let activity_line = match (&app.turn, asked(app), &app.finished) {
         (Some(turn), ..) => activity(turn),
         (None, Some(text), _) => status(theme::AGENT, '◆', text),
@@ -401,6 +412,16 @@ fn input(prompt: &Prompt, width: usize, top: usize) -> (Vec<Line<'static>>, Posi
         .collect();
     let cursor = Position::new((PROMPT.len() + col) as u16, (row - skip) as u16);
     (lines, cursor, skip)
+}
+
+/// The line of background subagent `id` while it runs.
+fn running(id: u64, subagent: &Subagent) -> Line<'static> {
+    let took = elapsed(subagent.elapsed);
+    let text = match &subagent.step {
+        Some(step) => format!("subagent {id} · {took} · {step}"),
+        None => format!("subagent {id} · {took}"),
+    };
+    status(theme::MUTED, '◆', text)
 }
 
 /// The activity row while a turn runs, starting with the spinner.
@@ -1161,6 +1182,39 @@ mod tests {
             "  ←   run_command  timed out after 120 s"
         );
         assert_eq!(result("", Exit::Cancelled), "  ←   run_command  cancelled");
+    }
+
+    #[test]
+    fn running_background_subagents_have_a_line_each_when_there_is_room() {
+        let mut app = app("", "");
+        for id in [1, 2] {
+            app.on_event(axon_protocol::Event::SubagentStep {
+                call: id,
+                id: Some(id),
+                name: "run_command".into(),
+                args: r#"{"command": "make flash"}"#.into(),
+            });
+        }
+        let screen = render(&app, &[], 40, 14);
+        assert_eq!(
+            screen.rows[9..12],
+            [
+                "◆ subagent 1 · 0s · run_command make fla",
+                "◆ subagent 2 · 0s · run_command make fla",
+                "",
+            ],
+            "{:?}",
+            screen.rows
+        );
+        // They never take the input's room.
+        let has_input = |app: &App, height| {
+            let screen = render(app, &[], 40, height);
+            screen.rows.iter().any(|row| row == ">")
+        };
+        for height in 1..10 {
+            let without = has_input(&super::App::default(), height);
+            assert_eq!(has_input(&app, height), without, "{height}");
+        }
     }
 
     #[test]

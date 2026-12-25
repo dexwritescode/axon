@@ -273,7 +273,10 @@ async fn spawn_mcp_saving(
             };
             match event {
                 Some(
-                    Event::ToolCallStreaming { .. } | Event::ContextUsed { .. } | Event::Usage(_),
+                    Event::ToolCallStreaming { .. }
+                    | Event::ContextUsed { .. }
+                    | Event::SubagentStep { .. }
+                    | Event::Usage(_),
                 ) => {}
                 Some(Event::ModeChanged { .. }) if !mode_told => mode_told = true,
                 Some(event) => {

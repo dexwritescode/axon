@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use async_openai::types::chat::ChatCompletionRequestMessage;
@@ -40,6 +40,9 @@ pub(crate) struct Subagents {
     started: Mutex<BTreeMap<u64, Arc<Running>>>,
     news: mpsc::UnboundedSender<News>,
     receiver: Mutex<Option<mpsc::UnboundedReceiver<News>>>,
+    /// Where their steps go. Weak, so a subagent never keeps an ended
+    /// session's events open.
+    steps: OnceLock<mpsc::WeakSender<Event>>,
     /// Fires when the session ends.
     stop: CancellationToken,
 }
@@ -52,6 +55,7 @@ impl Default for Subagents {
             started: Mutex::default(),
             news,
             receiver: Mutex::new(Some(receiver)),
+            steps: OnceLock::new(),
             stop: CancellationToken::new(),
         }
     }
@@ -326,6 +330,11 @@ impl Subagents {
         self.last.store(last, Ordering::Relaxed);
     }
 
+    /// Send the subagents' steps to `events`, the frontend's, as they come.
+    pub(crate) fn show_steps(&self, events: &mpsc::Sender<Event>) {
+        let _ = self.steps.set(events.downgrade());
+    }
+
     /// Run `task` with `agent` in the background, for tool call `call`; its
     /// number. What it asks the user, and its end, go to the receiver.
     pub(crate) fn start(&self, agent: Agent, task: String, call: u64) -> u64 {
@@ -343,11 +352,14 @@ impl Subagents {
             .expect("started lock")
             .insert(id, Arc::clone(&running));
         let (session, news) = (self.stop.clone(), self.news.clone());
+        let steps = self.steps.get().cloned();
         tokio::spawn(async move {
             let _done = running.done.clone().drop_guard();
             let (answer, mut answers) = mpsc::unbounded_channel();
             let shown = Shown::Session {
                 id,
+                call,
+                steps,
                 running: &running,
                 answers: answer,
                 news: &news,
@@ -450,15 +462,21 @@ pub(crate) enum Ended {
     Rejected,
 }
 
-/// Where a subagent's approval requests and questions, and the rules
-/// "always" adds, go.
+/// Where a subagent's approval requests and questions, the rules "always"
+/// adds, and its steps go. `call` is the tool call that started it.
 pub(crate) enum Shown<'a> {
     /// The events of the turn waiting for it.
-    Turn(&'a mpsc::Sender<Event>),
+    Turn {
+        call: u64,
+        events: &'a mpsc::Sender<Event>,
+    },
     /// The session, which sends them between turns: background subagent
-    /// `id`, answered on `answers`. Its other steps go to its progress.
+    /// `id`, answered on `answers`. Its steps go to the frontend at once,
+    /// through `steps`, and to its progress.
     Session {
         id: u64,
+        call: u64,
+        steps: Option<mpsc::WeakSender<Event>>,
         running: &'a Arc<Running>,
         answers: mpsc::UnboundedSender<Answer>,
         news: &'a mpsc::UnboundedSender<News>,
@@ -468,18 +486,20 @@ pub(crate) enum Shown<'a> {
 impl Shown<'_> {
     async fn show(&self, mut event: Event) {
         match self {
-            Shown::Turn(events) => {
-                if matches!(
-                    event,
+            Shown::Turn { call, events } => {
+                let event = match event {
                     Event::ApprovalRequested { .. }
-                        | Event::QuestionAsked { .. }
-                        | Event::RuleAdded { .. }
-                ) {
-                    let _ = events.send(event).await;
-                }
+                    | Event::QuestionAsked { .. }
+                    | Event::RuleAdded { .. } => event,
+                    Event::ToolCallStarted { name, args, .. } => step(*call, None, name, args),
+                    _ => return,
+                };
+                let _ = events.send(event).await;
             }
             Shown::Session {
                 id: number,
+                call,
+                steps,
                 running,
                 answers,
                 news,
@@ -497,11 +517,29 @@ impl Shown<'_> {
                         })
                     }
                     Event::RuleAdded { .. } => News::Rule(event),
+                    Event::ToolCallStarted { name, args, .. } => {
+                        let step = step(*call, Some(*number), name.clone(), args.clone());
+                        // One a busy frontend has no room for is left out:
+                        // the next one replaces it anyway.
+                        if let Some(steps) = steps.as_ref().and_then(|steps| steps.upgrade()) {
+                            let _ = steps.try_send(step);
+                        }
+                        return;
+                    }
                     _ => return,
                 };
                 let _ = news.send(told);
             }
         }
+    }
+}
+
+fn step(call: u64, id: Option<u64>, name: String, args: String) -> Event {
+    Event::SubagentStep {
+        call,
+        id,
+        name,
+        args,
     }
 }
 
@@ -1091,6 +1129,53 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(saved.past.contains(&Past::Event(rule)));
+    }
+
+    #[tokio::test]
+    async fn a_subagents_steps_are_shown_as_they_come_and_not_saved() {
+        let server = MockServer::start().await;
+        let (root, dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        std::fs::write(dir.path().join("notes.txt"), "milk\n").unwrap();
+        let store = Store::new(root.path(), dir.path(), "test-model");
+        // Straight from the session: the test helpers leave steps out.
+        let mcp = async { crate::mcp::Started::default() };
+        let agent = agent(&server, dir.path());
+        let mut handle = crate::session::spawn(agent, mcp, store, Saved::default());
+        let read = tool_calls(&[("t1", "read_file", r#"{"path":"notes.txt"}"#)]);
+        let step = |call, id| Event::SubagentStep {
+            call,
+            id,
+            name: "read_file".into(),
+            args: r#"{"path":"notes.txt"}"#.into(),
+        };
+
+        // Waiting for it.
+        respond(&server, run_subagent()).await;
+        respond(&server, reply(&["Milk."])).await;
+        respond_to_subagent(&server, read.clone()).await;
+        respond_to_subagent(&server, reply(&["It says milk."])).await;
+        let events = prompt(&mut handle, "go").await;
+        assert!(events.contains(&step(1, None)), "{events:?}");
+
+        // In the background, during the turn that started it.
+        respond(&server, start_in_background()).await;
+        respond(
+            &server,
+            reply(&["On it."]).set_delay(Duration::from_millis(500)),
+        )
+        .await;
+        respond_to_subagent(&server, read).await;
+        respond_to_subagent(&server, reply(&["Milk."])).await;
+        let events = prompt(&mut handle, "again").await;
+        assert!(events.contains(&step(3, Some(1))), "{events:?}");
+
+        drop(handle.commands);
+        while handle.events.recv().await.is_some() {}
+        let (_, saved) = Store::open(root.path(), dir.path(), "test-model", &Resume::Latest)
+            .unwrap()
+            .unwrap();
+        let steps = |item: &&Past| matches!(item, Past::Event(Event::SubagentStep { .. }));
+        assert_eq!(saved.past.iter().filter(steps).count(), 0);
     }
 
     /// End the session and start it again from its file; what it shows of

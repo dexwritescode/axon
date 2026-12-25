@@ -159,6 +159,17 @@ pub enum Event {
     /// Tool call `call` started background subagent `id`; numbers go on from
     /// one run of a session to the next.
     SubagentStarted { id: u64, call: u64, task: String },
+    /// The subagent of tool call `call` calls tool `name` with `args`, the
+    /// JSON text it sent: what it does now. `id` is its number when it runs
+    /// in the background, None when the turn waits for it. Sent at once,
+    /// during turns and between them, and not part of `History`.
+    SubagentStep {
+        call: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+        name: String,
+        args: String,
+    },
     /// Background command `id` was still running when axon closed, which
     /// stopped it. Found out when the session is resumed, and part of its
     /// `History`; the model hears of it with the next prompt.
@@ -640,6 +651,15 @@ mod tests {
                 task: "check".into(),
             },
             json!({"type": "subagent_started", "id": 1, "call": 4, "task": "check"}),
+        );
+        same(
+            Event::SubagentStep {
+                call: 4,
+                id: None,
+                name: "grep".into(),
+                args: "{}".into(),
+            },
+            json!({"type": "subagent_step", "call": 4, "name": "grep", "args": "{}"}),
         );
         same(
             Event::CommandLost {

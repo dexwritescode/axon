@@ -1,6 +1,6 @@
 //! UI state and how keys and session events change it. No terminal I/O.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::mem;
 use std::time::{Duration, Instant};
 
@@ -65,6 +65,8 @@ pub(crate) struct App {
     /// What a background subagent asked while the input had text: shown once
     /// it's empty, so what the user types can't answer it.
     pub(crate) held: Option<Event>,
+    /// The background subagents running, by number; a line each.
+    pub(crate) subagents: BTreeMap<u64, Subagent>,
     /// Names of the tool calls started and not yet finished, by id.
     pub(crate) calls: HashMap<u64, String>,
     /// The first history row shown, or `None` to follow the bottom.
@@ -72,6 +74,26 @@ pub(crate) struct App {
     /// The screen as last drawn.
     pub(crate) view: View,
     pub(crate) settings: Settings,
+}
+
+/// A background subagent that's running.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Subagent {
+    started: Instant,
+    /// Time since it started, as of the last tick.
+    pub(crate) elapsed: Duration,
+    /// Its latest tool call; None before the first.
+    pub(crate) step: Option<String>,
+}
+
+impl Subagent {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            elapsed: Duration::ZERO,
+            step: None,
+        }
+    }
 }
 
 /// An `ask_user` call waiting for the user's answer.
@@ -254,6 +276,20 @@ fn short(task: &str) -> String {
     match line.char_indices().nth(TASK_CHARS) {
         Some((end, _)) => format!("{}…", &line[..end]),
         None => line.to_string(),
+    }
+}
+
+/// A tool call in a few words: the tool and its first text argument, one
+/// line of it. The drawing cuts it to the width.
+fn step(name: &str, args: &str) -> String {
+    let args: Option<serde_json::Value> = serde_json::from_str(args).ok();
+    let first = args.as_ref().and_then(|args| {
+        let mut values = args.as_object()?.values();
+        values.find_map(|value| value.as_str()?.lines().next())
+    });
+    match first {
+        Some(arg) => format!("{name} {arg}"),
+        None => name.to_string(),
     }
 }
 
@@ -628,6 +664,9 @@ impl App {
             turn.frame += 1;
             turn.elapsed = now.saturating_duration_since(turn.started);
         }
+        for subagent in self.subagents.values_mut() {
+            subagent.elapsed = now.saturating_duration_since(subagent.started);
+        }
     }
 
     /// Show `activity` unless a cancel is already under way.
@@ -775,6 +814,7 @@ impl App {
                 stopped,
                 ..
             } => {
+                self.subagents.remove(&id);
                 let ending = match (stopped, failed) {
                     (true, _) => "was stopped",
                     (false, true) => "failed",
@@ -791,16 +831,35 @@ impl App {
                 failed: true,
                 text: String::new(),
             }],
-            Event::SubagentLost { id, task } => vec![Committed::Finished {
-                title: format!(
-                    "subagent {id} was stopped when axon closed · {}",
-                    short(&task)
-                ),
-                failed: true,
-                text: String::new(),
-            }],
+            Event::SubagentLost { id, task } => {
+                self.subagents.remove(&id);
+                vec![Committed::Finished {
+                    title: format!(
+                        "subagent {id} was stopped when axon closed · {}",
+                        short(&task)
+                    ),
+                    failed: true,
+                    text: String::new(),
+                }]
+            }
             // The tool call shows it.
-            Event::CommandStarted { .. } | Event::SubagentStarted { .. } => Vec::new(),
+            Event::CommandStarted { .. } => Vec::new(),
+            Event::SubagentStarted { id, .. } => {
+                self.subagents.entry(id).or_insert_with(Subagent::new);
+                Vec::new()
+            }
+            // One in the background can come just before its start.
+            Event::SubagentStep { id, name, args, .. } => {
+                let step = step(&name, &args);
+                match id {
+                    Some(id) => {
+                        let subagent = self.subagents.entry(id).or_insert_with(Subagent::new);
+                        subagent.step = Some(step);
+                    }
+                    None => self.set_activity(Activity::Running(format!("subagent · {step}"))),
+                }
+                Vec::new()
+            }
             // Kept in the session for measuring; not shown.
             Event::Usage(_) => Vec::new(),
             Event::ModeChanged { mode } => {
@@ -924,6 +983,86 @@ mod tests {
             ]
         );
         assert!(app.finished.is_none() && app.turn.is_none());
+    }
+
+    fn subagent_step(id: Option<u64>, args: &str) -> Event {
+        Event::SubagentStep {
+            call: 4,
+            id,
+            name: "run_command".into(),
+            args: args.into(),
+        }
+    }
+
+    #[test]
+    fn a_running_background_subagent_has_a_line_until_it_ends() {
+        let mut app = App::default();
+        let started = Event::SubagentStarted {
+            id: 1,
+            call: 4,
+            task: "Flash it.".into(),
+        };
+        assert_eq!(app.on_event(started), []);
+        assert_eq!(app.subagents[&1].step, None);
+        let args = r#"{"timeout": 5, "command": "make flash\nmake test"}"#;
+        assert_eq!(app.on_event(subagent_step(Some(1), args)), []);
+        assert_eq!(
+            app.subagents[&1].step.as_deref(),
+            Some("run_command make flash")
+        );
+        app.on_tick(app.subagents[&1].started + Duration::from_secs(130));
+        assert_eq!(app.subagents[&1].elapsed, Duration::from_secs(130));
+
+        // A step that comes just before the start isn't lost.
+        app.on_event(subagent_step(Some(2), "{}"));
+        app.on_event(Event::SubagentStarted {
+            id: 2,
+            call: 5,
+            task: "Check it.".into(),
+        });
+        assert_eq!(app.subagents[&2].step.as_deref(), Some("run_command"));
+
+        for id in [1, 2] {
+            app.on_event(Event::SubagentFinished {
+                id,
+                call: 4,
+                task: "Flash it.".into(),
+                result: "Done.".into(),
+                failed: false,
+                stopped: false,
+            });
+        }
+        assert!(app.subagents.is_empty());
+    }
+
+    #[test]
+    fn a_waiting_subagents_step_shows_in_the_activity_row() {
+        let mut app = busy_app();
+        app.on_event(subagent_step(None, r#"{"command": "ls"}"#));
+        assert_eq!(
+            *activity(&app),
+            Activity::Running("subagent · run_command ls".into())
+        );
+        assert!(app.subagents.is_empty());
+    }
+
+    #[test]
+    fn a_resumed_session_shows_no_line_for_old_subagents() {
+        let mut app = App::default();
+        let started = |id| {
+            Past::Event(Event::SubagentStarted {
+                id,
+                call: 4,
+                task: "Check.".into(),
+            })
+        };
+        let lost = Past::Event(Event::SubagentLost {
+            id: 1,
+            task: "Check.".into(),
+        });
+        let items = vec![started(1), lost];
+        app.on_event(Event::History { items });
+        assert!(app.subagents.is_empty());
     }
 
     #[test]

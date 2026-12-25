@@ -108,6 +108,7 @@ impl Turn {
                 _,
                 Event::ToolCallStreaming { .. }
                 | Event::Paused { .. }
+                | Event::SubagentStep { .. }
                 | Event::ContextLimit { .. }
                 | Event::ContextUsed { .. },
             ) => {}
