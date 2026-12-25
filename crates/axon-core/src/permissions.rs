@@ -241,6 +241,7 @@ enum Split {
 }
 
 /// Split `command` on `&&`, `||`, `;`, `|`, `&` and newlines outside quotes.
+/// Redirections to or from `/dev/null` touch nothing, so they're left out.
 fn split(command: &str) -> Split {
     let mut parts = Vec::new();
     let mut part = String::new();
@@ -282,6 +283,14 @@ fn split(command: &str) -> Split {
                 }
                 parts.push(std::mem::take(&mut part));
             }
+            (None, '>' | '<') if let Some(length) = null_target(c, chars.clone()) => {
+                chars.by_ref().take(length).for_each(drop);
+                // The stream's number: `2>`, but not `a2>`.
+                let word = part.trim_end_matches(|c: char| c.is_ascii_digit());
+                if word.is_empty() || word.ends_with(char::is_whitespace) {
+                    part.truncate(word.len());
+                }
+            }
             (None, '>') => {
                 // Into a file, unless it's `>&N` (handled above).
                 if chars.peek() != Some(&'&') {
@@ -312,6 +321,21 @@ fn split(command: &str) -> Split {
         true => Split::Unsafe(parts),
         false => Split::Parts(parts),
     }
+}
+
+/// The characters after the redirection `arrow` (`>` or `<`) up to the end
+/// of its target, if that is `/dev/null`.
+fn null_target(arrow: char, rest: impl Iterator<Item = char>) -> Option<usize> {
+    let rest: String = rest.collect();
+    let target = match arrow {
+        '>' => rest.strip_prefix('>').unwrap_or(&rest),
+        _ => &rest,
+    };
+    let after = target
+        .trim_start_matches([' ', '\t'])
+        .strip_prefix("/dev/null")?;
+    let ends = after.is_empty() || after.starts_with([' ', '\t', '\n', ';', '|', '&', '<', '>']);
+    ends.then(|| rest.chars().count() - after.chars().count())
 }
 
 /// Whether `part` runs a string as a command: `sh -c`, `eval` and the like.
@@ -425,6 +449,39 @@ mod tests {
             Split::Parts(parts(&["cargo test 2>&1", "tail -5"]))
         );
         assert_eq!(split(r"echo a\;b"), Split::Parts(parts(&[r"echo a\;b"])));
+    }
+
+    #[test]
+    fn redirections_to_and_from_dev_null_are_left_out() {
+        for (command, expected) in [
+            ("ls a 2>/dev/null | head", &["ls a", "head"][..]),
+            ("pwd 2> /dev/null; ls", &["pwd", "ls"]),
+            ("make >/dev/null 2>&1", &["make  2>&1"]),
+            ("make >>/dev/null&&ls", &["make", "ls"]),
+            ("make &>/dev/null", &["make"]),
+            ("</dev/null axon 2>/dev/null", &["axon"]),
+            ("ls a2>/dev/null", &["ls a2"]),
+            ("echo '2>/dev/null'", &["echo '2>/dev/null'"]),
+        ] {
+            assert_eq!(split(command), Split::Parts(parts(expected)), "{command}");
+        }
+        for command in [
+            "ls >/dev/nullx",
+            "ls >/dev/null/../x",
+            "ls >/dev/null\"x\"",
+            "ls >/dev/null\\x",
+            "ls 2>/dev/null >out.txt",
+            "ls <<</dev/null",
+            "ls >|/dev/null",
+            "ls 2>/dev/null $(rm x)",
+        ] {
+            assert!(matches!(split(command), Split::Unsafe(_)), "{command}");
+        }
+        let p = permissions(&["run_command(git *)"], &["run_command(git push)"]);
+        assert_eq!(
+            p.decide("run_command", &command("git push 2>/dev/null"), &[]),
+            Decision::Deny("run_command(git push)".parse().unwrap())
+        );
     }
 
     #[test]
