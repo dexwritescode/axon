@@ -653,6 +653,7 @@ fn cut(result: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agents::{Agents, NamedAgent};
     use crate::permissions::Permissions;
     use crate::store::{Saved, Store};
     use crate::test_support::{
@@ -756,6 +757,7 @@ mod tests {
                     id: 1,
                     call: 1,
                     task: TASK.into(),
+                    agent: None,
                 },
                 Event::ToolCallFinished {
                     id: 1,
@@ -1121,6 +1123,7 @@ mod tests {
             .unwrap();
         let rule = Event::RuleAdded {
             rule: "run_command(ls *)".into(),
+            agent: None,
         };
         assert_eq!(next_event(&mut handle).await, rule);
         drop(handle.commands);
@@ -1129,6 +1132,199 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(saved.past.contains(&Past::Event(rule)));
+    }
+
+    /// The session's agent, able to start `coder`, which works in `cwd`.
+    fn with_coder(server: &MockServer, dir: &TempDir, cwd: &std::path::Path) -> Agent {
+        with_coder_in(PermissionMode::Ask, server, dir, cwd)
+    }
+
+    fn with_coder_in(
+        mode: PermissionMode,
+        server: &MockServer,
+        dir: &TempDir,
+        cwd: &std::path::Path,
+    ) -> Agent {
+        let coder = NamedAgent {
+            name: "coder".into(),
+            description: "Changes code".into(),
+            cwd: Some(cwd.into()),
+            system_prompt: None,
+            tools: Some(vec!["read_file".into(), "run_command".into()]),
+            permissions: Permissions {
+                allow: vec!["run_command(cat *)".parse().unwrap()],
+                deny: vec!["run_command(git push*)".parse().unwrap()],
+                mode,
+            },
+        };
+        Agent {
+            system: "You are BUDDY.".into(),
+            agents: Arc::new(Agents::new(vec![coder], None)),
+            ..agent(server, dir.path())
+        }
+    }
+
+    /// The model starts the agent `name` in the background.
+    fn start_agent(name: &str) -> ResponseTemplate {
+        let args = json!({ "task": TASK, "background": true, "agent": name }).to_string();
+        tool_calls(&[("c1", "run_subagent", &args)])
+    }
+
+    #[tokio::test]
+    async fn a_named_agent_has_its_own_folder_prompt_tools_and_permissions() {
+        let server = MockServer::start().await;
+        let (dir, project) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        std::fs::write(project.path().join("AGENTS.md"), "Be careful.\n").unwrap();
+        std::fs::write(project.path().join("notes.txt"), "milk\n").unwrap();
+        let mut handle = spawn_started(with_coder(&server, &dir, project.path())).await;
+        // The session's mode isn't the agent's.
+        let mode = PermissionMode::Auto;
+        handle
+            .commands
+            .send(Command::SetMode { mode })
+            .await
+            .unwrap();
+        next_event(&mut handle).await;
+        respond(&server, start_agent("coder")).await;
+        respond(&server, reply(&["On it."])).await;
+        // The first is allowed by its rules; the second asks.
+        respond_to_subagent(&server, run_command("cat notes.txt")).await;
+        respond_to_subagent(&server, run_command("touch made")).await;
+        respond_to_subagent(&server, reply(&["Milk."])).await;
+
+        let events = prompt(&mut handle, "go").await;
+
+        assert!(events.contains(&Event::SubagentStarted {
+            id: 1,
+            call: 1,
+            task: TASK.into(),
+            agent: Some("coder".into()),
+        }));
+        assert_eq!(next_event(&mut handle).await, asks_to_run(3, "touch made"));
+        handle
+            .commands
+            .send(approval(3, true, None, false))
+            .await
+            .unwrap();
+        assert_eq!(finished(&mut handle).await, ("Milk.".into(), false));
+        assert!(project.path().join("made").exists() && !dir.path().join("made").exists());
+
+        let (messages, tools) = subagent_requests(&server).await;
+        assert_eq!(tools, ["read_file", "run_command"]);
+        let output = messages[1].as_array().unwrap().last().unwrap()["content"].clone();
+        assert!(output.as_str().unwrap().contains("milk"), "{output}");
+        let bodies = server.received_requests().await.unwrap();
+        let systems: Vec<String> = bodies
+            .iter()
+            .map(|request| request.body_json::<Value>().unwrap())
+            .map(|body| body["messages"][0]["content"].as_str().unwrap().to_string())
+            .filter(|system| system.contains(SUBAGENT_PROMPT))
+            .collect();
+        let folder = project.path().canonicalize().unwrap();
+        assert!(systems[0].starts_with("You are Axon, a coding agent working in"));
+        assert!(
+            systems[0].contains(folder.to_str().unwrap()),
+            "{}",
+            systems[0]
+        );
+        assert!(systems[0].contains("Be careful.") && !systems[0].contains("BUDDY"));
+    }
+
+    #[tokio::test]
+    async fn a_named_agent_in_auto_mode_runs_all_but_what_is_denied_while_the_session_asks() {
+        let server = MockServer::start().await;
+        let dir = TempDir::new().unwrap();
+        let agent = with_coder_in(PermissionMode::Auto, &server, &dir, dir.path());
+        let mut handle = spawn_started(agent).await;
+        respond(&server, start_agent("coder")).await;
+        respond(&server, reply(&["On it."])).await;
+        respond_to_subagent(&server, run_command("touch made")).await;
+        respond_to_subagent(&server, run_command("git push")).await;
+        respond_to_subagent(&server, reply(&["Made it."])).await;
+
+        prompt(&mut handle, "go").await;
+
+        assert_eq!(finished(&mut handle).await, ("Made it.".into(), false));
+        assert!(dir.path().join("made").exists());
+        let (messages, _) = subagent_requests(&server).await;
+        let last = messages[2].as_array().unwrap().last().unwrap()["content"].clone();
+        assert!(
+            last.as_str().unwrap().contains("denied by the rule"),
+            "{last}"
+        );
+        respond(&server, run_command("touch mine")).await;
+        prompt_answering(&mut handle, "you", Some(false)).await;
+        assert!(!dir.path().join("mine").exists());
+    }
+
+    #[tokio::test]
+    async fn always_for_a_named_agent_is_for_its_later_runs_only_a_resumed_session_too() {
+        let server = MockServer::start().await;
+        let (root, dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let store = Store::new(root.path(), dir.path(), "test-model");
+        let agent = || with_coder(&server, &dir, dir.path());
+        let mut handle = spawn_saving(agent(), store, Saved::default(), ()).await;
+        respond(&server, start_agent("coder")).await;
+        respond(&server, reply(&["On it."])).await;
+        respond_to_subagent(&server, run_command("ls")).await;
+        respond_to_subagent(&server, reply(&["Listed."])).await;
+        prompt(&mut handle, "go").await;
+        next_event(&mut handle).await;
+        handle
+            .commands
+            .send(approval(2, true, None, true))
+            .await
+            .unwrap();
+        assert_eq!(
+            next_event(&mut handle).await,
+            Event::RuleAdded {
+                rule: "run_command(ls *)".into(),
+                agent: Some("coder".into()),
+            }
+        );
+        finished(&mut handle).await;
+        drop(handle.commands);
+        while handle.events.recv().await.is_some() {}
+
+        let (store, saved) = Store::open(root.path(), dir.path(), "test-model", &Resume::Latest)
+            .unwrap()
+            .unwrap();
+        let mut handle = spawn_saving(agent(), store, saved, ()).await;
+        next_event(&mut handle).await; // the history
+        respond(&server, start_agent("coder")).await;
+        respond(&server, reply(&["On it."])).await;
+        respond_to_subagent(&server, run_command("ls")).await;
+        respond_to_subagent(&server, reply(&["Again."])).await;
+        prompt(&mut handle, "again").await;
+        assert_eq!(finished(&mut handle).await, ("Again.".into(), false));
+
+        // The session's own call still asks.
+        respond(&server, run_command("ls")).await;
+        let events = prompt_answering(&mut handle, "you", Some(false)).await;
+        let asks = |event: &Event| matches!(event, Event::ApprovalRequested { .. });
+        assert!(events.iter().any(asks), "{events:?}");
+    }
+
+    #[tokio::test]
+    async fn an_agent_there_isnt_or_whose_folder_is_gone_fails_the_call() {
+        let server = MockServer::start().await;
+        let dir = TempDir::new().unwrap();
+        let gone = dir.path().join("gone");
+        let mut handle = spawn_started(with_coder(&server, &dir, &gone)).await;
+        for (name, error) in [
+            (
+                "cook",
+                "error: no agent cook; the agents are coder".to_string(),
+            ),
+            ("coder", format!("error: agent coder: {}: ", gone.display())),
+        ] {
+            respond(&server, start_agent(name)).await;
+            respond(&server, reply(&["Ok."])).await;
+            prompt(&mut handle, "go").await;
+            let sent = sent_messages(&server).await;
+            let last = sent.last().unwrap().as_array().unwrap().last().unwrap()["content"].clone();
+            assert!(last.as_str().unwrap().starts_with(&error), "{last}");
+        }
     }
 
     #[tokio::test]
@@ -1279,6 +1475,7 @@ mod tests {
             id: 2,
             call: 1,
             task: TASK.into(),
+            agent: None,
         }));
         finished(&mut handle).await;
 

@@ -19,6 +19,7 @@ use futures::StreamExt;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::agents::Agents;
 use crate::backend::ReasoningHistory;
 use crate::background::Background;
 use crate::compact::{self, Summary};
@@ -83,6 +84,11 @@ pub(crate) const RETRY_WAITS: [Duration; 3] = [
 ];
 
 pub(crate) struct Agent {
+    /// Its name among the profile's agents; None for the session's own and
+    /// for copies of it.
+    pub(crate) name: Option<String>,
+    /// The agents `run_subagent` can start by name.
+    pub(crate) agents: Arc<Agents>,
     pub(crate) client: ModelClient,
     /// Canonical; tools can't reach outside it.
     pub(crate) cwd: PathBuf,
@@ -605,32 +611,48 @@ impl Agent {
                 }
                 Ok(Action::Subagent {
                     task,
-                    background: true,
+                    background,
+                    agent: name,
                 }) => {
-                    let number = self.subagents.start(self.for_subagent(), task.clone(), id);
-                    let started = Event::SubagentStarted {
-                        id: number,
-                        call: id,
-                        task,
+                    let agent = match &name {
+                        None => Ok(self.for_subagent()),
+                        Some(name) => self.agents.start(name, self),
                     };
-                    events.send(started).await?;
-                    Outcome::output(format!(
-                        "Started background subagent {number}. You'll be told its report before \
-                         the user's next message after it ends."
-                    ))
-                }
-                Ok(Action::Subagent {
-                    task,
-                    background: false,
-                }) => {
-                    let agent = self.for_subagent();
-                    let shown = Shown::Turn { call: id, events };
-                    match subagents::run(&agent, &task, asking.cancel, asking.answers, shown).await
-                    {
-                        _ if asking.cancel.is_cancelled() => Outcome::cancelled(),
-                        Ended::Report(report) => Outcome::output(report),
-                        Ended::Failed(error) => Outcome::failed(format!("the subagent {error}")),
-                        Ended::Rejected => Outcome::rejected(),
+                    match agent {
+                        Err(error) => Outcome::failed(error),
+                        Ok(agent) if background => {
+                            let number = self.subagents.start(agent, task.clone(), id);
+                            let started = Event::SubagentStarted {
+                                id: number,
+                                call: id,
+                                task,
+                                agent: name,
+                            };
+                            events.send(started).await?;
+                            Outcome::output(format!(
+                                "Started background subagent {number}. You'll be told its \
+                                 report before the user's next message after it ends."
+                            ))
+                        }
+                        Ok(agent) => {
+                            let shown = Shown::Turn { call: id, events };
+                            match subagents::run(
+                                &agent,
+                                &task,
+                                asking.cancel,
+                                asking.answers,
+                                shown,
+                            )
+                            .await
+                            {
+                                _ if asking.cancel.is_cancelled() => Outcome::cancelled(),
+                                Ended::Report(report) => Outcome::output(report),
+                                Ended::Failed(error) => {
+                                    Outcome::failed(format!("the subagent {error}"))
+                                }
+                                Ended::Rejected => Outcome::rejected(),
+                            }
+                        }
                     }
                 }
                 Ok(Action::SubagentStatus { id }) => match self.subagents.status(id) {
@@ -667,6 +689,8 @@ impl Agent {
     /// its own tools (`tools::for_subagent`), files seen, plan and size.
     pub(crate) fn for_subagent(&self) -> Agent {
         Agent {
+            name: None,
+            agents: Arc::default(),
             client: self.client.clone(),
             cwd: self.cwd.clone(),
             system: format!("{}\n\n{SUBAGENT_PROMPT}", self.system),
@@ -743,7 +767,8 @@ impl Agent {
         for rule in rules {
             let text = rule.to_string();
             self.added.lock().expect("added lock").push(rule);
-            events.send(Event::RuleAdded { rule: text }).await?;
+            let agent = self.name.clone();
+            events.send(Event::RuleAdded { rule: text, agent }).await?;
         }
         Ok(())
     }

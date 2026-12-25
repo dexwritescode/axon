@@ -10,7 +10,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use axon_core::{AgentConfig, Backend, McpConfig, ModelConfig, Permissions, RequestPause, Scope};
+use axon_core::{
+    AgentConfig, Backend, McpConfig, ModelConfig, NamedAgent, Permissions, RequestPause, Scope,
+};
 use axon_protocol::{McpServer, McpTransport, PermissionMode};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
@@ -321,6 +323,20 @@ struct Profile {
     instructions_exclude_scopes: Vec<String>,
     #[serde(default)]
     permissions: PermissionsEntry,
+    #[serde(default)]
+    agents: BTreeMap<String, AgentEntry>,
+}
+
+/// An `[agents.<name>]` entry: an agent `run_subagent` starts by name.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentEntry {
+    description: String,
+    cwd: Option<String>,
+    system_prompt: Option<String>,
+    tools: Option<Vec<String>>,
+    #[serde(default)]
+    permissions: PermissionsEntry,
 }
 
 /// The `[permissions]` table: rules like `run_command(cargo test*)`, and
@@ -405,15 +421,18 @@ fn profile(text: &str, lookup: impl Fn(&str) -> Option<String>) -> Result<Profil
     if profile.allow.is_some() {
         return Err("allow moved into each server: [mcp_servers.<name>] allow = [...]".into());
     }
-    if let Some(tools) = &profile.tools {
-        let known = axon_core::tool_names();
-        if let Some(unknown) = tools.iter().find(|tool| !known.contains(tool)) {
-            return Err(format!(
-                "unknown tool: {unknown}; the tools are {}",
-                known.join(", ")
-            ));
-        }
+    known_tools(profile.tools.as_deref())?;
+    let runs_subagents = |tools: &Vec<String>| tools.iter().any(|tool| tool == "run_subagent");
+    if !profile.agents.is_empty() && !profile.tools.as_ref().is_some_and(runs_subagents) {
+        return Err("agents: tools has to list run_subagent, which starts them".into());
     }
+    let agents = profile
+        .agents
+        .into_iter()
+        .map(|(name, entry)| {
+            named_agent(&name, entry, &lookup).map_err(|e| format!("agents.{name}: {e}"))
+        })
+        .collect::<Result<_, _>>()?;
     let mcp_servers = profile
         .mcp_servers
         .into_iter()
@@ -442,27 +461,86 @@ fn profile(text: &str, lookup: impl Fn(&str) -> Option<String>) -> Result<Profil
             "instructions_exclude_scopes: {name} can't be left out; only user can"
         ));
     }
-    let rules = |list: &[String], key: &str| {
-        list.iter()
-            .map(|rule| rule.parse().map_err(|e| format!("permissions.{key}: {e}")))
-            .collect::<Result<Vec<_>, _>>()
-    };
-    let permissions = Permissions {
-        allow: rules(&profile.permissions.allow, "allow")?,
-        deny: rules(&profile.permissions.deny, "deny")?,
-        mode: profile.permissions.mode,
-    };
+    let permissions = permissions(&profile.permissions)?;
     Ok(ProfileConfig {
         agent: AgentConfig {
             system_prompt: profile.system_prompt,
             tools: profile.tools,
             user_instructions: None,
             permissions,
+            agents,
         },
         mcp_servers,
         mcp_exclude_scopes,
         exclude_user_instructions: !profile.instructions_exclude_scopes.is_empty(),
     })
+}
+
+/// An error naming the first of `tools` that isn't a built-in one.
+fn known_tools(tools: Option<&[String]>) -> Result<(), String> {
+    let known = axon_core::tool_names();
+    let unknown = tools.and_then(|tools| tools.iter().find(|tool| !known.contains(tool)));
+    match unknown {
+        Some(unknown) => Err(format!(
+            "unknown tool: {unknown}; the tools are {}",
+            known.join(", ")
+        )),
+        None => Ok(()),
+    }
+}
+
+fn permissions(entry: &PermissionsEntry) -> Result<Permissions, String> {
+    let rules = |list: &[String], key: &str| {
+        list.iter()
+            .map(|rule| rule.parse().map_err(|e| format!("permissions.{key}: {e}")))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    Ok(Permissions {
+        allow: rules(&entry.allow, "allow")?,
+        deny: rules(&entry.deny, "deny")?,
+        mode: entry.mode,
+    })
+}
+
+/// The agent `name` that `entry` describes.
+fn named_agent(
+    name: &str,
+    entry: AgentEntry,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<NamedAgent, String> {
+    let plain = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    if name.is_empty() || !name.chars().all(plain) {
+        return Err("a name has only letters, digits, - and _".into());
+    }
+    if entry.description.trim().is_empty() {
+        return Err("description is empty; the model picks the agent by it".into());
+    }
+    known_tools(entry.tools.as_deref())?;
+    let cwd = entry.cwd.map(|cwd| folder(&cwd, lookup)).transpose()?;
+    Ok(NamedAgent {
+        name: name.into(),
+        description: entry.description.trim().into(),
+        cwd,
+        system_prompt: entry.system_prompt,
+        tools: entry.tools,
+        permissions: permissions(&entry.permissions)?,
+    })
+}
+
+/// The folder `cwd` names, its `${VAR}`s and a leading `~` filled in. A
+/// relative one is an error: it would depend on where axon was started.
+fn folder(cwd: &str, lookup: &impl Fn(&str) -> Option<String>) -> Result<PathBuf, String> {
+    let filled = match cwd.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("${{HOME}}{rest}"),
+        _ => cwd.to_string(),
+    };
+    let path = PathBuf::from(expand(&filled, lookup).map_err(|e| format!("cwd: {e}"))?);
+    match path.is_absolute() {
+        true => Ok(path),
+        false => Err(format!(
+            "cwd: {cwd} must be an absolute path, or start with ~/"
+        )),
+    }
 }
 
 /// The server `name` that `entry` describes, its `${VAR}`s filled in.
@@ -1222,6 +1300,84 @@ command = "/bin/other"
         assert_eq!(
             profile("instructions_exclude_scopes = ['project']", no_vars),
             Err("instructions_exclude_scopes: project can't be left out; only user can".into())
+        );
+    }
+
+    #[test]
+    fn a_profiles_agents_are_read() {
+        let home = |name: &str| (name == "HOME").then(|| "/home/u".to_string());
+        let text = "tools = ['run_subagent']\n\
+            [agents.axon-coder]\ndescription = ' Changes axon '\ncwd = '~/source/axon'\n\
+            system_prompt = 'Be brief.'\ntools = ['read_file']\n\
+            [agents.axon-coder.permissions]\nmode = 'auto'\ndeny = ['run_command(git push*)']\n\
+            [agents.reader]\ndescription = 'Finds things'";
+        let agents = profile(text, home).unwrap().agent.agents;
+        assert_eq!(
+            agents,
+            [
+                NamedAgent {
+                    name: "axon-coder".into(),
+                    description: "Changes axon".into(),
+                    cwd: Some("/home/u/source/axon".into()),
+                    system_prompt: Some("Be brief.".into()),
+                    tools: Some(vec!["read_file".into()]),
+                    permissions: Permissions {
+                        allow: vec![],
+                        deny: vec!["run_command(git push*)".parse().unwrap()],
+                        mode: PermissionMode::Auto,
+                    },
+                },
+                NamedAgent {
+                    name: "reader".into(),
+                    description: "Finds things".into(),
+                    cwd: None,
+                    system_prompt: None,
+                    tools: None,
+                    permissions: Permissions::default(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_bad_agent_is_an_error_naming_it() {
+        let error = |agent: &str| {
+            let text = format!("tools = ['run_subagent']\n{agent}");
+            profile(&text, no_vars).unwrap_err()
+        };
+        for (agent, expected) in [
+            (
+                "[agents.'a b']\ndescription = 'x'",
+                "agents.a b: a name has only letters, digits, - and _",
+            ),
+            (
+                "[agents.a]\ndescription = ' '",
+                "agents.a: description is empty; the model picks the agent by it",
+            ),
+            (
+                "[agents.a]\ndescription = 'x'\ncwd = 'source/axon'",
+                "agents.a: cwd: source/axon must be an absolute path, or start with ~/",
+            ),
+            (
+                "[agents.a]\ndescription = 'x'\ncwd = '~/axon'",
+                "agents.a: cwd: HOME is not set",
+            ),
+            (
+                "[agents.a]\ndescription = 'x'\ntools = ['fly']",
+                "agents.a: unknown tool: fly;",
+            ),
+            (
+                "[agents.a]\ndescription = 'x'\npermissions.deny = ['read_file']",
+                "agents.a: permissions.deny: read_file: ",
+            ),
+        ] {
+            let error = error(agent);
+            assert!(error.starts_with(expected), "{error}");
+        }
+        assert!(error("[agents.a]").contains("missing field `description`"));
+        assert_eq!(
+            profile("[agents.a]\ndescription = 'x'", no_vars),
+            Err("agents: tools has to list run_subagent, which starts them".into())
         );
     }
 

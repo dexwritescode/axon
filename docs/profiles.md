@@ -32,6 +32,7 @@ Every field is optional.
 | `mcp_exclude_scopes` | Scopes whose [MCP servers](mcp.md) this profile's sessions leave out: `"user"`, `"local"` |
 | `instructions_exclude_scopes` | `["user"]` leaves out the [user's instructions](configuration.md#user-instructions), `~/.axon/AGENTS.md` |
 | `permissions` | Rules for which file writes and commands run or are refused without asking, and the mode for the rest; see below |
+| `agents` | Agents `run_subagent` can start by name, each with its own folder, prompt, tools and permissions; see [Agents](#agents) |
 
 The built-in tools are `read_file`, `list_dir`, `grep`, `find`, `write_file`, `edit_file`, `run_command`, `update_plan`, `ask_user` and `run_subagent`. `run_subagent` is offered only when `tools` lists it: it hands work to a [subagent](subagents.md); `subagent_status` and `stop_subagent` come with it. `command_output` and `stop_command` come with `run_command`: they show a [background command](acp.md#background-commands)'s output and stop one. `ask_user` lets the model ask the user a question mid-turn and get the answer back; see [Questions](tui.md#questions) in the TUI. Over ACP it's a form the editor shows ([ACP](acp.md#questions)); in evals the model always gets "The user didn't answer." `update_plan` keeps the model's [plan](plan.md).
 
@@ -120,9 +121,43 @@ A frontend can switch the mode during a session, even in the middle of a turn: t
 
 `auto` with deny rules is meant for unattended work in a repository you can reset, not for a machine you can't: the deny list is a guard, not a sandbox.
 
+## Agents
+
+An `[agents.<name>]` table is an agent the model can hand work to with [`run_subagent`](subagents.md), instead of a copy of itself. For example, a voice assistant that passes code changes on:
+
+```toml
+system_prompt = "You are BUDDY, a voice assistant. Answer in one or two short sentences."
+tools = ["ask_user", "run_subagent"]
+
+[agents.axon-coder]
+description = "Changes code in the axon repo"
+cwd = "~/source/axon"
+tools = ["read_file", "list_dir", "grep", "find", "write_file", "edit_file", "run_command", "update_plan"]
+
+[agents.axon-coder.permissions]
+mode = "accept-edits"
+allow = ["run_command(cargo test *)", "run_command(git diff *)"]
+deny = ["run_command(git push*)"]
+```
+
+| Field | Meaning |
+| --- | --- |
+| `description` | What the agent is for; the model picks by it. Required |
+| `cwd` | The folder it works in: an absolute path, `~/...`, or with `${VAR}`. The session's when left out. The model sees it next to the description |
+| `system_prompt` | Its system prompt. Left out, it's Axon's own, not the profile's |
+| `tools` | The built-in tools it gets. Left out, all of them |
+| `permissions` | Its rules and mode, as [above](#permissions). Left out, everything asks |
+
+- The user's instructions and its folder's `AGENTS.md` are added to its prompt.
+- Its permissions are its own: the profile's rules, the session's mode (Shift+Tab, `AXON_PERMISSION_MODE`) and the session's "always" rules don't apply to it. "Always" on one of its requests is for that agent, for the rest of the session. With `mode = "auto"` it runs everything its `deny` rules don't refuse, while the session itself still asks.
+- It gets no MCP tools, and like any subagent it can't start others.
+- The folder is looked up when the agent starts: if it's gone, the call fails and the model is told.
+- A name has letters, digits, `-` and `_`. `tools` in the profile has to list `run_subagent`.
+- In [evals](evals.md) agents run in `auto`, as the session does.
+
 ## Errors
 
-Axon stops with an error if the profile can't be read or parsed, names an unknown field or built-in tool, has a permission rule that isn't valid or names a tool other than `run_command`, `write_file` or `edit_file`, has a permission `mode` other than `ask`, `accept-edits` or `auto`, leaves out a scope other than `user` or `local`, gives a server a field of the other type or a `url` that isn't `http://` or `https://`, or uses a `${VAR}` that's unset (or empty) and has no default.
+Axon stops with an error if the profile can't be read or parsed, names an unknown field or built-in tool, has a permission rule that isn't valid or names a tool other than `run_command`, `write_file` or `edit_file`, has an agent without a `description` or with a relative `cwd`, has a permission `mode` other than `ask`, `accept-edits` or `auto`, leaves out a scope other than `user` or `local`, gives a server a field of the other type or a `url` that isn't `http://` or `https://`, or uses a `${VAR}` that's unset (or empty) and has no default.
 
 A server's tools are known only once Axon connects to it. So a server that fails to start or can't be reached, a header that isn't valid, or an `allow` entry its server doesn't list, is reported as an error when a session starts, not when Axon starts.
 

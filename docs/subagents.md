@@ -19,6 +19,9 @@ and `stop_subagent` with it ([below](#status-and-stop)).
 
 - `task`: the whole instruction. The subagent doesn't see the conversation, so the instruction has
   to stand on its own and say what to report.
+- `agent`: one of the [profile's agents](profiles.md#agents), with its own folder, prompt, tools and
+  permissions. Left out, the subagent is a copy of the session's agent, as described below. Offered
+  only when the profile has agents.
 - `background` (default `false`): run it while the conversation goes on, instead of waiting.
 
 The subagent is the same either way. What differs is the conversation's side:

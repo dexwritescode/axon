@@ -53,6 +53,9 @@ async fn main() -> Result<()> {
         ..config.agent
     };
     agent.permissions.mode = PermissionMode::Auto;
+    for named in &mut agent.agents {
+        named.permissions.mode = PermissionMode::Auto;
+    }
     let factory = CoreFactory::new(
         config.model,
         agent,

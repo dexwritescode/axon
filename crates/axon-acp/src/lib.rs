@@ -63,9 +63,21 @@ struct Events {
     early: VecDeque<Event>,
     /// The model's context size, once the session told it.
     limit: Option<u64>,
+    /// The names of the background subagents that are named agents, by
+    /// number.
+    agents: HashMap<u64, String>,
 }
 
 impl Events {
+    /// How background subagent `id` is called: "Subagent 1", or "Subagent 1
+    /// (coder)" for a named agent.
+    fn subagent(&self, id: u64) -> String {
+        match self.agents.get(&id) {
+            Some(name) => format!("Subagent {id} ({name})"),
+            None => format!("Subagent {id}"),
+        }
+    }
+
     async fn next(&mut self) -> Option<Event> {
         match self.early.pop_front() {
             Some(event) => Some(event),
@@ -133,14 +145,15 @@ impl Idle {
                                 .send_notification(SessionNotification::new(id.clone(), update));
                         }
                         Some(Event::ApprovalRequested { id, change, subagent: Some(by), .. }) => {
+                            let by = events.subagent(by);
                             asking = Some(Box::pin(async move {
                                 let approve = asker.approve(id, change, Some(by)).await?;
                                 Some(approval(id, approve))
                             }));
                         }
                         Some(Event::QuestionAsked { id, question, subagent: Some(by) }) => {
+                            let question = format!("{}: {question}", events.subagent(by));
                             asking = Some(Box::pin(async move {
-                                let question = format!("Subagent {by}: {question}");
                                 let answer = asker.question(id, question).await?;
                                 Some(Command::Answer { id, answer })
                             }));
@@ -208,6 +221,7 @@ async fn serve_on(
                             receiver: handle.events,
                             early: VecDeque::new(),
                             limit: None,
+                            agents: HashMap::new(),
                         };
                         let idle = Idle::start(
                             &connection,
@@ -431,10 +445,12 @@ impl Prompt<'_> {
                 | Event::Usage(_)
                 | Event::Paused { .. }
                 | Event::CommandStarted { .. }
-                | Event::SubagentStarted { .. }
                 | Event::SubagentStep { .. }
                 | Event::CommandLost { .. }
                 | Event::SubagentLost { .. } => {}
+                Event::SubagentStarted { id, agent, .. } => {
+                    events.agents.extend(agent.map(|name| (id, name)));
+                }
                 // ACP session modes and "always" options come later.
                 Event::ModeChanged { .. } | Event::RuleAdded { .. } => {}
             }
@@ -471,14 +487,14 @@ struct Asker<'a> {
 }
 
 impl Asker<'_> {
-    /// Ask the client to approve `change` for tool call `id`, of background
-    /// subagent `subagent` if given; `None` when the client cancelled the
+    /// Ask the client to approve `change` for tool call `id`, of the
+    /// background subagent called `subagent` if given; `None` when the client cancelled the
     /// request. Anything but the allow option, an error too, rejects it.
     /// On `session/cancel` the client must answer a pending request with
     /// cancelled (ACP requires it); until it does, this waits.
-    async fn approve(&self, id: u64, change: Change, subagent: Option<u64>) -> Option<bool> {
-        let title = |what: String| match subagent {
-            Some(by) => format!("Subagent {by}: {what}"),
+    async fn approve(&self, id: u64, change: Change, subagent: Option<String>) -> Option<bool> {
+        let title = |what: String| match &subagent {
+            Some(by) => format!("{by}: {what}"),
             None => what,
         };
         let fields = match change {
@@ -1622,6 +1638,32 @@ mod tests {
                 Some("Subagent 1: Run make flash")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_named_agents_request_says_its_name() {
+        let mut test = start(Answer::Allow).await;
+        let pending = test.prompt(&["go"]);
+        test.core.next().await;
+        let started = Event::SubagentStarted {
+            id: 1,
+            call: 4,
+            task: "Fix it.".into(),
+            agent: Some("coder".into()),
+        };
+        test.core.send(started).await;
+        let end = Event::TurnEnded {
+            stop: StopReason::EndTurn,
+        };
+        test.core.send(end).await;
+        response(pending).await.unwrap();
+
+        test.core.send(subagent_asks(7)).await;
+        let asked = received(&mut test.asked).await;
+        assert_eq!(
+            asked.tool_call.fields.title.as_deref(),
+            Some("Subagent 1 (coder): Run make flash")
+        );
     }
 
     #[tokio::test]

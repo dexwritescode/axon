@@ -235,6 +235,38 @@ pub(crate) fn enabled(names: Option<&[String]>) -> Vec<ChatCompletionTools> {
     tools
 }
 
+/// `tools` with `agents` (names and descriptions) as `run_subagent`'s
+/// choices; without any, it has no `agent` argument.
+pub(crate) fn with_agents(
+    mut tools: Vec<ChatCompletionTools>,
+    agents: &[(&str, String)],
+) -> Vec<ChatCompletionTools> {
+    if agents.is_empty() {
+        return tools;
+    }
+    let names: Vec<&str> = agents.iter().map(|(name, _)| *name).collect();
+    let list: Vec<String> = agents
+        .iter()
+        .map(|(name, description)| format!("{name}: {description}"))
+        .collect();
+    let description = format!(
+        "Who does the work, when one of these fits it. Each already works in its project's \
+         folder, with its own tools and permissions, so just say what to do there. Leave it out \
+         for a copy of yourself.\n{}",
+        list.join("\n")
+    );
+    for tool in &mut tools {
+        if let ChatCompletionTools::Function(tool) = tool
+            && tool.function.name == "run_subagent"
+            && let Some(parameters) = &mut tool.function.parameters
+        {
+            parameters["properties"]["agent"] =
+                json!({"type": "string", "enum": names, "description": description});
+        }
+    }
+    tools
+}
+
 /// The tools a subagent gets of `tools`: no subagents of its own, and
 /// commands in the foreground only.
 pub(crate) fn for_subagent(tools: &[ChatCompletionTools]) -> Vec<ChatCompletionTools> {
@@ -332,9 +364,13 @@ pub(crate) enum Action {
     StopCommand { id: u64 },
     /// `update_plan`: the model's whole plan, replacing the last one.
     Plan(Vec<axon_protocol::Step>),
-    /// `run_subagent`: run `task` with a subagent, waiting for its report
-    /// unless in the `background`.
-    Subagent { task: String, background: bool },
+    /// `run_subagent`: run `task` with a subagent, the named `agent` if
+    /// given, waiting for its report unless in the `background`.
+    Subagent {
+        task: String,
+        background: bool,
+        agent: Option<String>,
+    },
     /// `subagent_status`: how background subagent `id` is doing.
     SubagentStatus { id: u64 },
     /// `stop_subagent`: stop background subagent `id`.
@@ -362,6 +398,13 @@ pub(crate) fn run(cwd: &Path, name: &str, args: &str) -> Result<Action, String> 
             task => Ok(Action::Subagent {
                 task: task.into(),
                 background: optional_bool(&args, "background")?.unwrap_or(false),
+                agent: match args.get("agent") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(name)) => {
+                        Some(name.trim().to_string()).filter(|name| !name.is_empty())
+                    }
+                    Some(_) => return Err("agent must be a string".into()),
+                },
             }),
         },
         "update_plan" => plan::parse(&args).map(Action::Plan),
@@ -538,6 +581,32 @@ mod tests {
     }
 
     #[test]
+    fn named_agents_are_run_subagents_choices() {
+        let agent = |tools: Vec<ChatCompletionTools>| {
+            let tool = tools
+                .into_iter()
+                .find(|t| name(t) == "run_subagent")
+                .unwrap();
+            serde_json::to_value(tool).unwrap()["function"]["parameters"]["properties"]["agent"]
+                .clone()
+        };
+        assert_eq!(agent(with_agents(schemas(), &[])), Value::Null);
+        let two = agent(with_agents(
+            schemas(),
+            &[
+                ("coder", "Changes code".into()),
+                ("reader", "Finds things".into()),
+            ],
+        ));
+        assert_eq!(two["enum"], json!(["coder", "reader"]));
+        let description = two["description"].as_str().unwrap();
+        assert!(
+            description.ends_with("\ncoder: Changes code\nreader: Finds things"),
+            "{description}"
+        );
+    }
+
+    #[test]
     fn command_output_needs_an_id() {
         let output = |args| run(Path::new("."), "command_output", args);
         assert_eq!(
@@ -590,6 +659,7 @@ mod tests {
             Ok(Action::Subagent {
                 task: "check it".into(),
                 background: false,
+                agent: None,
             })
         );
         assert_eq!(
@@ -597,7 +667,20 @@ mod tests {
             Ok(Action::Subagent {
                 task: "check it".into(),
                 background: true,
+                agent: None,
             })
+        );
+        assert_eq!(
+            start(r#"{"task": "check it", "agent": "coder"}"#),
+            Ok(Action::Subagent {
+                task: "check it".into(),
+                background: false,
+                agent: Some("coder".into()),
+            })
+        );
+        assert_eq!(
+            start(r#"{"task": "check it", "agent": 2}"#),
+            Err("agent must be a string".into())
         );
         assert_eq!(
             start(r#"{"task": " "}"#),
