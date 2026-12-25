@@ -132,6 +132,7 @@ pub(crate) fn agent(server: &MockServer, cwd: &Path) -> Agent {
         max_requests: Some(25),
         request_pause: RequestPause::Fixed(Duration::ZERO),
         retry_waits: &[],
+        max_rejections: 1,
         seen: Default::default(),
         background: Default::default(),
         used: Default::default(),

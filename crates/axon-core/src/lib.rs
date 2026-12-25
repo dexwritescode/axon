@@ -193,6 +193,7 @@ impl SessionFactory for CoreFactory {
                 max_requests: self.config.max_turn_requests,
                 request_pause: self.config.request_pause,
                 retry_waits: &turn::RETRY_WAITS,
+                max_rejections: 1,
                 seen: Default::default(),
                 background: Default::default(),
                 used: Default::default(),

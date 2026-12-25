@@ -166,6 +166,7 @@ impl Agents {
             max_requests: session.max_requests,
             request_pause: session.request_pause,
             retry_waits: session.retry_waits,
+            max_rejections: 1,
             seen: Mutex::default(),
             background: Background::default(),
             used: Mutex::default(),

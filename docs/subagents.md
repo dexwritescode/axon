@@ -139,8 +139,11 @@ the subagent waits with them. Then the frontend gets the oldest as an `ApprovalR
 - **A prompt sent instead of an answer** withdraws the request: it isn't a no, and it's sent again
   after that turn. A `/compact` does too. An answer that comes meanwhile is ignored.
 - **"Always"** adds the rule to the session and saves it at once, so it holds after resuming.
-- **Rejecting without a reason** ends the subagent, which fails with, for example, `the user rejected
-  run_command` and the command. With a reason, it hears it and goes on.
+- **Rejecting** doesn't end the subagent: it's told not to get the same done another way, to go on
+  with what doesn't depend on it, and to say in its report what was left undone. With a reason, it hears the reason.
+- **Three rejections in a row** without a reason end it, so it can't keep asking. It fails with, for
+  example, `the user rejected 3 requests in a row, the last run_command` and the command. Approving
+  one, or giving a reason, starts the count over; calls that run without asking don't.
 - **Stopping the subagent** drops its request.
 
 In the TUI, `◆ subagent 1 asks:` comes before the change or question, and the keys work as in a

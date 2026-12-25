@@ -27,6 +27,10 @@ const ARG_CHARS: usize = 60;
 const RESULT_HEAD: usize = 8 * 1024;
 const RESULT_TAIL: usize = 4 * 1024;
 
+/// The rejections in a row that end a background subagent: one would throw a
+/// long job away over one command.
+const MAX_REJECTIONS: usize = 3;
+
 /// The line added to a subagent's system prompt.
 pub(crate) const SUBAGENT_PROMPT: &str = "You are a subagent: another agent handed you this \
     task, and your last reply goes back to it, not to the user. Work it out on your own; ask the \
@@ -345,7 +349,8 @@ impl Subagents {
 
     /// Run `task` with `agent` in the background, for tool call `call`; its
     /// number. What it asks the user, and its end, go to the receiver.
-    pub(crate) fn start(&self, agent: Agent, task: String, call: u64) -> u64 {
+    pub(crate) fn start(&self, mut agent: Agent, task: String, call: u64) -> u64 {
+        agent.max_rejections = MAX_REJECTIONS;
         let id = self.last.fetch_add(1, Ordering::Relaxed) + 1;
         let running = Arc::new(Running {
             task: task.clone(),
@@ -388,7 +393,9 @@ impl Subagents {
                         Some(Latest::Tool { what, .. }) => what,
                         _ => "a tool call",
                     };
-                    let why = format!("the user rejected {what}");
+                    let why = format!(
+                        "the user rejected {MAX_REJECTIONS} requests in a row, the last {what}"
+                    );
                     (How::Failed(why.clone()), why, true)
                 }
             };
@@ -470,8 +477,9 @@ pub(crate) enum Ended {
     Report(String),
     /// Why it stopped short.
     Failed(String),
-    /// The user rejected one of its calls without a reason: they want to
-    /// step in, so a turn waiting for it ends too.
+    /// The user rejected one of its calls without a reason, or, in the
+    /// background, `MAX_REJECTIONS` in a row: they want to step in, so a
+    /// turn waiting for it ends too.
     Rejected,
 }
 
@@ -694,6 +702,7 @@ mod tests {
         agent, client_error, delta, end, prompt, prompt_answering, prompt_replying, reply, respond,
         sent_messages, spawn_saving, spawn_started, tool_calls,
     };
+    use crate::turn::REJECTED_GO_ON;
     use crate::worktree::tests::repo as worktree_repo;
     use axon_protocol::{Change, Command, Past, PermissionMode, Resume, SessionHandle, ToolResult};
     use serde_json::{Value, json};
@@ -1014,33 +1023,28 @@ mod tests {
         );
     }
 
+    /// Answer the next request, call `id` to run `command`.
+    async fn answer(handle: &mut SessionHandle, id: u64, command: &str, approve: bool) {
+        assert_eq!(next_event(handle).await, asks_to_run(id, command));
+        let answer = approval(id, approve, None, false);
+        handle.commands.send(answer).await.unwrap();
+    }
+
     #[tokio::test]
-    async fn rejecting_a_background_subagents_call_ends_it_and_a_reason_lets_it_go_on() {
+    async fn a_background_subagent_hears_a_rejection_and_goes_on() {
         let server = MockServer::start().await;
         let dir = TempDir::new().unwrap();
-        let mut handle = asking(&server, &dir, "make flash").await;
-        assert_eq!(next_event(&mut handle).await, asks_to_run(2, "make flash"));
-        handle
-            .commands
-            .send(approval(2, false, None, false))
-            .await
-            .unwrap();
-        assert_eq!(
-            finished(&mut handle).await,
-            ("the user rejected run_command `make flash`".into(), true)
-        );
-        respond(&server, reply(&["Ok."])).await;
-        prompt(&mut handle, "and?").await;
-        assert_eq!(
-            last_output(&server, 2).await,
-            format!(
-                "[Background subagent 1 (\"{TASK}\") failed: the user rejected run_command \
-                 `make flash`]\n\nand?"
-            )
-        );
+        let mut handle = asking(&server, &dir, "touch flashed").await;
+        respond_to_subagent(&server, reply(&["Not flashed."])).await;
+        answer(&mut handle, 2, "touch flashed", false).await;
+        assert_eq!(finished(&mut handle).await, ("Not flashed.".into(), false));
+        assert!(!dir.path().join("flashed").exists());
+        let (messages, _) = subagent_requests(&server).await;
+        assert_eq!(messages[1][2]["content"], REJECTED_GO_ON);
 
+        // With a reason, it hears that instead.
         let server = MockServer::start().await;
-        let mut handle = asking(&server, &dir, "make flash").await;
+        let mut handle = asking(&server, &dir, "touch flashed").await;
         respond_to_subagent(&server, reply(&["Not flashed: no board."])).await;
         next_event(&mut handle).await;
         let no = approval(2, false, Some("no board"), false);
@@ -1049,6 +1053,52 @@ mod tests {
             finished(&mut handle).await,
             ("Not flashed: no board.".into(), false)
         );
+        let (messages, _) = subagent_requests(&server).await;
+        assert_eq!(messages[1][2]["content"], format!("{REJECTED}: no board"));
+    }
+
+    #[tokio::test]
+    async fn three_rejections_in_a_row_end_a_background_subagent() {
+        let server = MockServer::start().await;
+        let dir = TempDir::new().unwrap();
+        let mut handle = asking(&server, &dir, "make one").await;
+        // One that runs without asking in between doesn't start the count over.
+        let look = tool_calls(&[("t1", "read_file", r#"{"path":"Makefile"}"#)]);
+        respond_to_subagent(&server, look).await;
+        respond_to_subagent(&server, run_command("make two")).await;
+        respond_to_subagent(&server, run_command("make three")).await;
+        answer(&mut handle, 2, "make one", false).await;
+        answer(&mut handle, 4, "make two", false).await;
+        answer(&mut handle, 5, "make three", false).await;
+        let why = "the user rejected 3 requests in a row, the last run_command `make three`";
+        assert_eq!(finished(&mut handle).await, (why.into(), true));
+
+        respond(&server, reply(&["Ok."])).await;
+        prompt(&mut handle, "and?").await;
+        assert_eq!(
+            last_output(&server, 2).await,
+            format!("[Background subagent 1 (\"{TASK}\") failed: {why}]\n\nand?")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_approval_or_a_reason_starts_the_count_of_rejections_over() {
+        let server = MockServer::start().await;
+        let dir = TempDir::new().unwrap();
+        let mut handle = asking(&server, &dir, "echo 2").await;
+        for id in 3..=9 {
+            respond_to_subagent(&server, run_command(&format!("echo {id}"))).await;
+        }
+        respond_to_subagent(&server, reply(&["Done."])).await;
+        for (id, approve) in [(2, false), (3, false), (4, true), (5, false), (6, false)] {
+            answer(&mut handle, id, &format!("echo {id}"), approve).await;
+        }
+        assert_eq!(next_event(&mut handle).await, asks_to_run(7, "echo 7"));
+        let no = approval(7, false, Some("not that"), false);
+        handle.commands.send(no).await.unwrap();
+        answer(&mut handle, 8, "echo 8", false).await;
+        answer(&mut handle, 9, "echo 9", false).await;
+        assert_eq!(finished(&mut handle).await, ("Done.".into(), false));
     }
 
     #[tokio::test]
