@@ -704,7 +704,7 @@ impl App {
                     text: output,
                 }]
             }
-            Event::TaskFinished {
+            Event::SubagentFinished {
                 id,
                 task,
                 result,
@@ -718,7 +718,7 @@ impl App {
                     None => line.to_string(),
                 };
                 vec![Committed::Finished {
-                    title: format!("task {id} {ending} · {task}"),
+                    title: format!("subagent {id} {ending} · {task}"),
                     failed,
                     text: result,
                 }]
@@ -1379,7 +1379,7 @@ mod tests {
             }]
         );
         assert_eq!(
-            app.on_event(Event::TaskFinished {
+            app.on_event(Event::SubagentFinished {
                 id: 2,
                 call: 7,
                 task: "Check the memory.\nUse system_info.".into(),
@@ -1387,12 +1387,12 @@ mod tests {
                 failed: false,
             }),
             [Committed::Finished {
-                title: "task 2 finished · Check the memory.".into(),
+                title: "subagent 2 finished · Check the memory.".into(),
                 failed: false,
                 text: "9 GB free".into(),
             }]
         );
-        let long = Event::TaskFinished {
+        let long = Event::SubagentFinished {
             id: 3,
             call: 9,
             task: "x".repeat(100),
@@ -1402,7 +1402,7 @@ mod tests {
         assert_eq!(
             app.on_event(long),
             [Committed::Finished {
-                title: format!("task 3 failed · {}…", "x".repeat(TASK_CHARS)),
+                title: format!("subagent 3 failed · {}…", "x".repeat(TASK_CHARS)),
                 failed: true,
                 text: String::new(),
             }]

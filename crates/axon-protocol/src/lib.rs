@@ -126,11 +126,11 @@ pub enum Event {
         exit: Exit,
         output: String,
     },
-    /// Background task `id`, started by tool call `call` (`start_task`)
-    /// with the instruction `task`, has ended: `result` is its last reply,
+    /// Background subagent `id`, started by tool call `call` (`run_subagent`
+    /// with `background`) with the instruction `task`, has ended: `result` is its last reply,
     /// or the error that stopped it when `failed`. Sent only between turns;
     /// the model hears of it with the next prompt.
-    TaskFinished {
+    SubagentFinished {
         id: u64,
         call: u64,
         task: String,
@@ -575,14 +575,14 @@ mod tests {
                 "exit": {"type": "code", "value": 0}, "output": "ok"}),
         );
         same(
-            Event::TaskFinished {
+            Event::SubagentFinished {
                 id: 1,
                 call: 4,
                 task: "check".into(),
                 result: "fine".into(),
                 failed: false,
             },
-            json!({"type": "task_finished", "id": 1, "call": 4, "task": "check",
+            json!({"type": "subagent_finished", "id": 1, "call": 4, "task": "check",
                 "result": "fine", "failed": false}),
         );
     }

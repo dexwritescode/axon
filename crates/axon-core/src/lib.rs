@@ -16,7 +16,7 @@ mod permissions;
 mod prompt;
 mod session;
 mod store;
-mod tasks;
+mod subagents;
 #[cfg(test)]
 mod test_support;
 mod tools;
@@ -182,7 +182,8 @@ impl SessionFactory for CoreFactory {
                 background: Default::default(),
                 used: Default::default(),
                 plan: Default::default(),
-                tasks: Default::default(),
+                subagents: Default::default(),
+                calls: Default::default(),
                 keep_exchanges: self.config.compact_keep_exchanges,
                 reasoning_history: self.config.reasoning_history,
                 context: Arc::new(Context::new(Box::new(move || {

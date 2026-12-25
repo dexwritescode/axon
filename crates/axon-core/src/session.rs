@@ -88,12 +88,11 @@ async fn run(
     }
 
     let mut history = saved.history;
-    let mut last_call = 0;
     // Background commands and tasks that ended since the last prompt, for
     // the model.
     let mut notices = Vec::new();
     let mut finished = agent.background.receiver().expect("the session's receiver");
-    let mut tasks = agent.tasks.receiver().expect("the session's receiver");
+    let mut tasks = agent.subagents.receiver().expect("the session's receiver");
 
     loop {
         // Between turns only: a command or task that ends during a turn is
@@ -139,7 +138,6 @@ async fn run(
                     &agent,
                     agent.context.limit(),
                     &mut history,
-                    &mut last_call,
                     &mut commands,
                     &events,
                     &mut record,
@@ -320,7 +318,6 @@ async fn turn(
     agent: &Agent,
     limit: Option<u64>,
     history: &mut Vec<Message>,
-    last_call: &mut u64,
     commands: &mut mpsc::Receiver<Command>,
     events: &mpsc::Sender<Event>,
     record: &mut Turn,
@@ -341,7 +338,6 @@ async fn turn(
                 history,
                 &turn_events,
                 Some(&mut answers),
-                last_call,
                 &cancel,
                 &mut compacted,
             )
