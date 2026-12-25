@@ -709,9 +709,14 @@ impl App {
                 task,
                 result,
                 failed,
+                stopped,
                 ..
             } => {
-                let ending = if failed { "failed" } else { "finished" };
+                let ending = match (stopped, failed) {
+                    (true, _) => "was stopped",
+                    (false, true) => "failed",
+                    (false, false) => "finished",
+                };
                 let line = task.lines().next().unwrap_or_default();
                 let task = match line.char_indices().nth(TASK_CHARS) {
                     Some((end, _)) => format!("{}…", &line[..end]),
@@ -1385,6 +1390,7 @@ mod tests {
                 task: "Check the memory.\nUse system_info.".into(),
                 result: "9 GB free".into(),
                 failed: false,
+                stopped: false,
             }),
             [Committed::Finished {
                 title: "subagent 2 finished · Check the memory.".into(),
@@ -1398,6 +1404,7 @@ mod tests {
             task: "x".repeat(100),
             result: String::new(),
             failed: true,
+            stopped: false,
         };
         assert_eq!(
             app.on_event(long),
@@ -1405,6 +1412,22 @@ mod tests {
                 title: format!("subagent 3 failed · {}…", "x".repeat(TASK_CHARS)),
                 failed: true,
                 text: String::new(),
+            }]
+        );
+        let stopped = Event::SubagentFinished {
+            id: 4,
+            call: 11,
+            task: "flash".into(),
+            result: "stopped".into(),
+            failed: true,
+            stopped: true,
+        };
+        assert_eq!(
+            app.on_event(stopped),
+            [Committed::Finished {
+                title: "subagent 4 was stopped · flash".into(),
+                failed: true,
+                text: "stopped".into(),
             }]
         );
     }

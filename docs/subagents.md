@@ -9,7 +9,8 @@ fresh context and the session's tools, under the same permissions. Only its repo
 its reading and searching don't fill the conversation's context. The model either waits for the
 report, as with any tool call, or runs the subagent in the background and goes on.
 
-`run_subagent` is offered only when the profile lists it in `tools`.
+`run_subagent` is offered only when the profile lists it in `tools`, and brings `subagent_status`
+and `stop_subagent` with it ([below](#status-and-stop)).
 
 ## The tool
 
@@ -64,6 +65,33 @@ each call comes up, so switching it (Shift+Tab in the TUI) applies to running su
 
 Cancelling the turn stops a waiting subagent. A background one stops when the session ends.
 
+## Status and stop
+
+Added 2026-12-25 (tested by session, TUI and ACP tests, and live on Qwen4: "How's it going?" →
+`subagent_status`, "Stop it." → `stop_subagent`, the command it ran killed). For background
+subagents, the two tools a background command has:
+
+- **`subagent_status {id}`**: how background subagent `id` is doing. While it runs: how long it has
+  run, its plan (as it last set it with `update_plan`) and its latest step, the tool call it made
+  with its first text argument, and how long it has run or how it ended:
+
+  ```
+  Background subagent 1 ("Flash the board and run the bring-up tests.") running for 2m 10s.
+  Plan:
+  [x] flash the board
+  [~] run the bring-up tests
+  Latest step: run_command `tests/bringup.sh` · running for 40s.
+  ```
+
+  Once it ended: `finished after …` with its report, `failed after …: <why>`, or `was stopped
+  after …` with its plan and latest step. Read-only; no approval.
+- **`stop_subagent {id}`**: stops it (its model request is dropped and a command it runs is killed),
+  waits for it to end and returns how far it got. No approval: starting it was asked for. One that
+  already ended says so.
+
+A stopped subagent's end isn't told to the model again (no notice before the next prompt). The
+frontend still gets `SubagentFinished`, with `stopped: true`.
+
 ## In the background
 
 Like a [background command](acp.md#background-commands):
@@ -72,9 +100,10 @@ Like a [background command](acp.md#background-commands):
   that turn. For example, `[Background subagent 1 ("Check the system memory.") finished: 9 of 32
   GB free.]`, or `failed: <why>`. The notice repeats the task's first line, cut to 80 characters.
 - **The frontend** gets `SubagentFinished`, between turns only: one that ends during a turn is
-  reported right after it.
-  - The TUI shows `◆ subagent 1 finished · <task>` (its first line, cut to 80 characters), then the
-    report.
+  reported right after it. `stopped` is set for one the model stopped.
+  - The TUI shows `◆ subagent 1 finished · <task>` (its first line, cut to 80 characters; `failed`
+    or `was stopped` instead of `finished`), then the report.
   - Over ACP it's a `tool_call_update` on the `run_subagent` call: status `completed` (or
-    `failed`), with the report as its content. ACP has no turns the agent starts by itself, so to
+    `failed`), with the report as its content (`Stopped` for a stopped one), and `rawOutput`
+    `{"stopped": true}` or `false`, so a client can tell a stop from a failure. ACP has no turns the agent starts by itself, so to
     let the model act on it, the client sends a prompt, such as "A background subagent finished."

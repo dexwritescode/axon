@@ -109,7 +109,7 @@ async fn run(
                 continue;
             }
             Some(task) = tasks.recv() => {
-                notices.push(task.notice());
+                notices.extend(task.notice());
                 if events.send(task.event()).await.is_err() {
                     return;
                 }

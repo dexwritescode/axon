@@ -136,6 +136,9 @@ pub enum Event {
         task: String,
         result: String,
         failed: bool,
+        /// The model stopped it (`stop_subagent`); `failed` too.
+        #[serde(default)]
+        stopped: bool,
     },
     /// What a resumed session showed before, in order; sent after
     /// `ContextLimit` and `ContextUsed`, only when there is something.
@@ -581,9 +584,10 @@ mod tests {
                 task: "check".into(),
                 result: "fine".into(),
                 failed: false,
+                stopped: false,
             },
             json!({"type": "subagent_finished", "id": 1, "call": 4, "task": "check",
-                "result": "fine", "failed": false}),
+                "result": "fine", "failed": false, "stopped": false}),
         );
     }
 

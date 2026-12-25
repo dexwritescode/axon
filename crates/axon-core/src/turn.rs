@@ -594,7 +594,8 @@ impl Agent {
                 }) => {
                     let agent = self.for_subagent();
                     let answers = asking.answers.as_deref_mut();
-                    match subagents::run(&agent, &task, asking.cancel, answers, Some(events)).await
+                    match subagents::run(&agent, &task, asking.cancel, answers, Some(events), None)
+                        .await
                     {
                         _ if asking.cancel.is_cancelled() => Outcome::cancelled(),
                         Ended::Report(report) => Outcome::output(report),
@@ -602,6 +603,18 @@ impl Agent {
                         Ended::Rejected => Outcome::rejected(),
                     }
                 }
+                Ok(Action::SubagentStatus { id }) => match self.subagents.status(id) {
+                    Ok(status) => Outcome::output(status),
+                    Err(error) => Outcome::failed(error),
+                },
+                // On cancel the subagent still stops: its stop token is cancelled.
+                Ok(Action::StopSubagent { id }) => tokio::select! {
+                    stopped = self.subagents.stop(id) => match stopped {
+                        Ok(output) => Outcome::output(output),
+                        Err(error) => Outcome::failed(error),
+                    },
+                    _ = asking.cancel.cancelled() => Outcome::cancelled(),
+                },
                 Ok(Action::Ask { question }) => match asking.question(question, events).await? {
                     Some(Some(answer)) => Outcome::output(answer),
                     Some(None) => Outcome::output(NO_ANSWER.into()),
