@@ -141,6 +141,7 @@ mod tests {
             id,
             call: id,
             task: "check".into(),
+            agent: None,
         })
     }
 

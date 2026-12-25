@@ -102,7 +102,13 @@ pub enum Event {
     },
     /// The rule `rule` lets calls run without asking for the rest of the
     /// session, a resumed one too: the user approved a call with `always`.
-    RuleAdded { rule: String },
+    /// `agent` is the named agent whose calls it's for, None for the
+    /// session's own.
+    RuleAdded {
+        rule: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
+    },
     /// The tool call `id` asks the user `question` (the `ask_user` tool); it
     /// waits for a `Command::Answer` with the same `id`, or for
     /// `Command::Cancel`. `subagent` is as for `ApprovalRequested`.
@@ -157,8 +163,15 @@ pub enum Event {
         stopped: bool,
     },
     /// Tool call `call` started background subagent `id`; numbers go on from
-    /// one run of a session to the next.
-    SubagentStarted { id: u64, call: u64, task: String },
+    /// one run of a session to the next. `agent` is the named agent it is,
+    /// None for a copy of the session's.
+    SubagentStarted {
+        id: u64,
+        call: u64,
+        task: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
+    },
     /// The subagent of tool call `call` calls tool `name` with `args`, the
     /// JSON text it sent: what it does now. `id` is its number when it runs
     /// in the background, None when the turn waits for it. Sent at once,
@@ -554,8 +567,16 @@ mod tests {
         same(
             Event::RuleAdded {
                 rule: "run_command(hi *)".into(),
+                agent: None,
             },
             json!({"type": "rule_added", "rule": "run_command(hi *)"}),
+        );
+        same(
+            Event::RuleAdded {
+                rule: "run_command(hi *)".into(),
+                agent: Some("coder".into()),
+            },
+            json!({"type": "rule_added", "rule": "run_command(hi *)", "agent": "coder"}),
         );
         same(
             Event::QuestionAsked {
@@ -649,8 +670,18 @@ mod tests {
                 id: 1,
                 call: 4,
                 task: "check".into(),
+                agent: None,
             },
             json!({"type": "subagent_started", "id": 1, "call": 4, "task": "check"}),
+        );
+        same(
+            Event::SubagentStarted {
+                id: 1,
+                call: 4,
+                task: "check".into(),
+                agent: Some("coder".into()),
+            },
+            json!({"type": "subagent_started", "id": 1, "call": 4, "task": "check", "agent": "coder"}),
         );
         same(
             Event::SubagentStep {

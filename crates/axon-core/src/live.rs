@@ -96,6 +96,7 @@ async fn live_profile_prompt_reaches_the_model_with_no_tools() {
         tools: Some(vec![]),
         user_instructions: None,
         permissions: Default::default(),
+        agents: vec![],
     };
     let factory = CoreFactory::new(live_config(), agent, Box::new(vec![]), root.path().into());
     let mut handle = factory

@@ -59,9 +59,9 @@ pub(crate) struct App {
     /// A question waiting for an answer; the question is already in the
     /// history and the input takes the answer.
     pub(crate) question: Option<Question>,
-    /// The background subagent the last approval or question came from,
+    /// What the background subagent is called that the last approval or question came from,
     /// between turns.
-    pub(crate) asker: Option<u64>,
+    pub(crate) asker: Option<String>,
     /// What a background subagent asked while the input had text: shown once
     /// it's empty, so what the user types can't answer it.
     pub(crate) held: Option<Event>,
@@ -84,6 +84,8 @@ pub(crate) struct Subagent {
     pub(crate) elapsed: Duration,
     /// Its latest tool call; None before the first.
     pub(crate) step: Option<String>,
+    /// The named agent it is, if any.
+    agent: Option<String>,
 }
 
 impl Subagent {
@@ -92,6 +94,7 @@ impl Subagent {
             started: Instant::now(),
             elapsed: Duration::ZERO,
             step: None,
+            agent: None,
         }
     }
 }
@@ -249,7 +252,7 @@ pub(crate) enum Committed {
     /// A question the model asked the user.
     Question(String),
     /// The change or question after it comes from this background subagent.
-    Asks(u64),
+    Asks(String),
     Error(String),
     Cancelled,
     /// The history was replaced by a summary: about `before` tokens, then `after`.
@@ -260,7 +263,10 @@ pub(crate) enum Committed {
     /// The model's plan, as it set it.
     Plan(Vec<Step>),
     /// A rule the user added with "always", for the rest of the session.
-    RuleAdded(String),
+    RuleAdded {
+        rule: String,
+        agent: Option<String>,
+    },
     /// A background command or task ended: what and how, then its output
     /// or result.
     Finished {
@@ -550,6 +556,13 @@ impl App {
         Some(Action::Submit(prompt))
     }
 
+    /// What background subagent `id` is called: "subagent 1", or "coder 1"
+    /// for the named agent "coder".
+    pub(crate) fn called(&self, id: u64) -> String {
+        let agent = self.subagents.get(&id).and_then(|s| s.agent.as_deref());
+        format!("{} {id}", agent.unwrap_or("subagent"))
+    }
+
     /// What a background subagent asked while the user typed, once the input
     /// is empty and nothing else waits for them.
     pub(crate) fn show_held(&mut self) -> Vec<Committed> {
@@ -725,12 +738,12 @@ impl App {
                 subagent,
             } => {
                 self.set_activity(Activity::Answering);
-                self.asker = subagent;
+                self.asker = subagent.map(|id| self.called(id));
                 self.end_question();
                 let draft = mem::take(&mut self.input);
                 self.question = Some(Question { id, draft });
                 let mut committed = self.take_reply();
-                committed.extend(subagent.map(Committed::Asks));
+                committed.extend(self.asker.clone().map(Committed::Asks));
                 committed.push(Committed::Question(question));
                 committed
             }
@@ -741,11 +754,11 @@ impl App {
                 subagent,
             } => {
                 self.set_activity(Activity::Approving);
-                self.asker = subagent;
+                self.asker = subagent.map(|id| self.called(id));
                 self.approval = Some(id);
                 self.always = always;
                 let mut committed = self.take_reply();
-                committed.extend(subagent.map(Committed::Asks));
+                committed.extend(self.asker.clone().map(Committed::Asks));
                 committed.push(Committed::Change(change));
                 committed
             }
@@ -814,6 +827,7 @@ impl App {
                 stopped,
                 ..
             } => {
+                let called = self.called(id);
                 self.subagents.remove(&id);
                 let ending = match (stopped, failed) {
                     (true, _) => "was stopped",
@@ -821,7 +835,7 @@ impl App {
                     (false, false) => "finished",
                 };
                 vec![Committed::Finished {
-                    title: format!("subagent {id} {ending} · {}", short(&task)),
+                    title: format!("{called} {ending} · {}", short(&task)),
                     failed,
                     text: result,
                 }]
@@ -832,20 +846,19 @@ impl App {
                 text: String::new(),
             }],
             Event::SubagentLost { id, task } => {
+                let called = self.called(id);
                 self.subagents.remove(&id);
                 vec![Committed::Finished {
-                    title: format!(
-                        "subagent {id} was stopped when axon closed · {}",
-                        short(&task)
-                    ),
+                    title: format!("{called} was stopped when axon closed · {}", short(&task)),
                     failed: true,
                     text: String::new(),
                 }]
             }
             // The tool call shows it.
             Event::CommandStarted { .. } => Vec::new(),
-            Event::SubagentStarted { id, .. } => {
-                self.subagents.entry(id).or_insert_with(Subagent::new);
+            Event::SubagentStarted { id, agent, .. } => {
+                let subagent = self.subagents.entry(id).or_insert_with(Subagent::new);
+                subagent.agent = agent;
                 Vec::new()
             }
             // One in the background can come just before its start.
@@ -866,7 +879,7 @@ impl App {
                 self.mode = mode;
                 Vec::new()
             }
-            Event::RuleAdded { rule } => vec![Committed::RuleAdded(rule)],
+            Event::RuleAdded { rule, agent } => vec![Committed::RuleAdded { rule, agent }],
             Event::History { items } => items
                 .into_iter()
                 .flat_map(|item| match item {
@@ -1001,6 +1014,7 @@ mod tests {
             id: 1,
             call: 4,
             task: "Flash it.".into(),
+            agent: None,
         };
         assert_eq!(app.on_event(started), []);
         assert_eq!(app.subagents[&1].step, None);
@@ -1019,6 +1033,7 @@ mod tests {
             id: 2,
             call: 5,
             task: "Check it.".into(),
+            agent: None,
         });
         assert_eq!(app.subagents[&2].step.as_deref(), Some("run_command"));
 
@@ -1033,6 +1048,39 @@ mod tests {
             });
         }
         assert!(app.subagents.is_empty());
+    }
+
+    #[test]
+    fn a_named_agent_is_called_by_its_name() {
+        let mut app = App::default();
+        app.on_event(subagent_step(Some(1), "{}")); // before its start
+        app.on_event(Event::SubagentStarted {
+            id: 1,
+            call: 4,
+            task: "Flash it.".into(),
+            agent: Some("coder".into()),
+        });
+        assert_eq!(app.called(1), "coder 1");
+        assert_eq!(
+            app.on_event(subagent_asks())[0],
+            Committed::Asks("coder 1".into())
+        );
+        let finished = app.on_event(Event::SubagentFinished {
+            id: 1,
+            call: 4,
+            task: "Flash it.".into(),
+            result: "Done.".into(),
+            failed: false,
+            stopped: false,
+        });
+        assert_eq!(
+            finished,
+            [Committed::Finished {
+                title: "coder 1 finished · Flash it.".into(),
+                failed: false,
+                text: "Done.".into(),
+            }]
+        );
     }
 
     #[test]
@@ -1054,6 +1102,7 @@ mod tests {
                 id,
                 call: 4,
                 task: "Check.".into(),
+                agent: None,
             })
         };
         let lost = Past::Event(Event::SubagentLost {
@@ -1114,7 +1163,10 @@ mod tests {
         let mut app = App::default();
         assert_eq!(
             app.on_event(subagent_asks()),
-            [Committed::Asks(1), Committed::Change(flash())]
+            [
+                Committed::Asks("subagent 1".into()),
+                Committed::Change(flash())
+            ]
         );
         assert_eq!(
             app.on_key(key(KeyCode::Char('y'))),
@@ -1150,7 +1202,7 @@ mod tests {
         assert_eq!(
             asked,
             [
-                Committed::Asks(1),
+                Committed::Asks("subagent 1".into()),
                 Committed::Question("Which port?".into())
             ]
         );
@@ -1177,7 +1229,10 @@ mod tests {
         app.on_key(key(KeyCode::Backspace));
         assert_eq!(
             app.show_held(),
-            [Committed::Asks(1), Committed::Change(flash())]
+            [
+                Committed::Asks("subagent 1".into()),
+                Committed::Change(flash())
+            ]
         );
         assert_eq!(app.approval, Some(7));
 
@@ -1795,9 +1850,13 @@ mod tests {
         assert!(app.approval.is_none() && app.always.is_empty());
         assert_eq!(
             app.on_event(Event::RuleAdded {
-                rule: "write_file(a.txt)".into()
+                rule: "write_file(a.txt)".into(),
+                agent: None,
             }),
-            [Committed::RuleAdded("write_file(a.txt)".into())]
+            [Committed::RuleAdded {
+                rule: "write_file(a.txt)".into(),
+                agent: None,
+            }]
         );
     }
 

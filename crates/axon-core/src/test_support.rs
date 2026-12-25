@@ -118,6 +118,8 @@ pub(crate) fn agent_timed(server: &MockServer, cwd: &Path, limit: Duration) -> A
 pub(crate) fn agent(server: &MockServer, cwd: &Path) -> Agent {
     let cwd = cwd.canonicalize().unwrap();
     Agent {
+        name: None,
+        agents: Default::default(),
         client: ModelClient::new(&config(api_url(server))),
         system: crate::prompt::system(&cwd),
         tools: crate::tools::schemas(),

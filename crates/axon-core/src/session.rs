@@ -73,11 +73,16 @@ async fn run(
         *agent.plan.lock().expect("plan lock") = steps;
     }
     // And with the rules the user added with "always".
-    let added = saved.past.iter().filter_map(|item| match item {
-        Past::Event(Event::RuleAdded { rule }) => rule.parse().ok(),
-        _ => None,
-    });
-    agent.added.lock().expect("added lock").extend(added);
+    for item in &saved.past {
+        if let Past::Event(Event::RuleAdded { rule, agent: name }) = item
+            && let Ok(rule) = rule.parse()
+        {
+            match name {
+                Some(name) => agent.agents.allow(name, rule),
+                None => agent.added.lock().expect("added lock").push(rule),
+            }
+        }
+    }
     // Its background commands and subagents were stopped when axon closed.
     // Saved, so they're told once.
     let found = Restart::of(&saved.past);
@@ -1687,7 +1692,10 @@ mod tests {
             })
             .collect();
         assert_eq!(asked, [vec![rule.clone()]], "{events:?}");
-        assert!(events.contains(&Event::RuleAdded { rule: rule.clone() }));
+        assert!(events.contains(&Event::RuleAdded {
+            rule: rule.clone(),
+            agent: None
+        }));
         drop(handle.commands);
         while handle.events.recv().await.is_some() {}
 

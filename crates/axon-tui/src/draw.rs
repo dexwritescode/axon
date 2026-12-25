@@ -104,8 +104,11 @@ fn committed(line: &Committed, width: u16, diff_rows: usize) -> Paragraph<'stati
             );
             return Paragraph::new(lines).wrap(Wrap { trim: false });
         }
-        Committed::RuleAdded(rule) => {
-            let line = format!("  ✓   allowed for this session · {rule}");
+        Committed::RuleAdded { rule, agent } => {
+            let line = match agent {
+                Some(agent) => format!("  ✓   allowed for {agent} in this session · {rule}"),
+                None => format!("  ✓   allowed for this session · {rule}"),
+            };
             return Paragraph::new(Line::from(line).fg(theme::MUTED));
         }
         Committed::Change(Change::WriteFile {
@@ -119,8 +122,8 @@ fn committed(line: &Committed, width: u16, diff_rows: usize) -> Paragraph<'stati
         }
         Committed::Change(Change::RunCommand { command, .. }) => ("  $   ", theme::INPUT, command),
         Committed::Question(question) => ("  ?   ", theme::AGENT, question),
-        Committed::Asks(id) => {
-            let line = format!("  ◆   subagent {id} asks:");
+        Committed::Asks(called) => {
+            let line = format!("  ◆   {called} asks:");
             return Paragraph::new(Line::from(line).fg(theme::AGENT).bold());
         }
         Committed::Change(Change::CallTool { tool, args }) => {
@@ -260,7 +263,7 @@ pub(crate) fn screen(frame: &mut Frame, app: &App, history: &[Committed]) -> Vie
         .subagents
         .iter()
         .take(room)
-        .map(|(id, subagent)| running(*id, subagent))
+        .map(|(id, subagent)| running(app.called(*id), subagent))
         .collect();
     let [
         history_area,
@@ -414,12 +417,12 @@ fn input(prompt: &Prompt, width: usize, top: usize) -> (Vec<Line<'static>>, Posi
     (lines, cursor, skip)
 }
 
-/// The line of background subagent `id` while it runs.
-fn running(id: u64, subagent: &Subagent) -> Line<'static> {
+/// The line of the background subagent `called` so while it runs.
+fn running(called: String, subagent: &Subagent) -> Line<'static> {
     let took = elapsed(subagent.elapsed);
     let text = match &subagent.step {
-        Some(step) => format!("subagent {id} · {took} · {step}"),
-        None => format!("subagent {id} · {took}"),
+        Some(step) => format!("{called} · {took} · {step}"),
+        None => format!("{called} · {took}"),
     };
     status(theme::MUTED, '◆', text)
 }
@@ -458,16 +461,16 @@ fn asked(app: &App) -> Option<String> {
     if app.held.is_some() {
         return Some("A subagent asks something · send or clear the input to see it".into());
     }
-    let id = app.asker?;
+    let called = app.asker.as_ref()?;
     if app.approval.is_some() {
-        Some(format!("Subagent {id} waits for approval"))
+        Some(format!("{called} waits for approval"))
     } else if app.reason.is_some() {
         Some(format!(
             "Why was it rejected? · Enter sends · Esc {ASK_LATER}"
         ))
     } else if app.question.is_some() {
         Some(format!(
-            "Subagent {id} waits for your answer · Enter sends · Esc {ASK_LATER}"
+            "{called} waits for your answer · Enter sends · Esc {ASK_LATER}"
         ))
     } else {
         None
@@ -818,7 +821,10 @@ mod tests {
         );
         let screen = render(
             &App::default(),
-            &[Committed::RuleAdded("run_command(ls *)".into())],
+            &[Committed::RuleAdded {
+                rule: "run_command(ls *)".into(),
+                agent: None,
+            }],
             60,
             10,
         );
@@ -1243,7 +1249,7 @@ mod tests {
         let text = screen.rows.join("\n");
         assert!(text.contains("◆   subagent 1 asks:"), "{text}");
         assert!(text.contains("line 29"), "{text}");
-        assert!(text.contains("◆ Subagent 1 waits for approval"), "{text}");
+        assert!(text.contains("◆ subagent 1 waits for approval"), "{text}");
         assert!(
             text.contains("[n] reject  · Esc to be asked later"),
             "{text}"

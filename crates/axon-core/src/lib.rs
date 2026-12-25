@@ -2,6 +2,7 @@
 //! and writes the user approves) and stream it to a frontend. Knows
 //! nothing about any frontend.
 
+mod agents;
 mod backend;
 mod background;
 mod compact;
@@ -27,12 +28,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use agents::Agents;
 use axon_protocol::{McpServer, Resume, SessionError, SessionFactory, SessionHandle};
 use context::Context;
 use model::ModelClient;
 use store::Store;
 use turn::Agent;
 
+pub use agents::NamedAgent;
 pub use backend::{
     Backend, ReasoningEffort, ReasoningHistory, UnknownBackend, UnknownReasoningEffort,
     UnknownReasoningHistory,
@@ -55,6 +58,8 @@ pub struct AgentConfig {
     pub user_instructions: Option<PathBuf>,
     /// Which file writes and commands run or are refused without asking.
     pub permissions: Permissions,
+    /// The agents `run_subagent` can start by name.
+    pub agents: Vec<NamedAgent>,
 }
 
 /// Where a configured MCP server comes from. Of servers with the same name
@@ -160,7 +165,12 @@ impl SessionFactory for CoreFactory {
         let base_url = self.config.base_url.clone();
         let api_key = self.config.api_key.clone();
         let model = self.config.model.clone();
+        let agents = Agents::new(
+            self.agent.agents.clone(),
+            self.agent.user_instructions.clone(),
+        );
         let tools = tools::enabled(self.agent.tools.as_deref());
+        let tools = tools::with_agents(tools, &agents.listed());
         let taken = tools
             .iter()
             .map(|tool| tools::name(tool).to_string())
@@ -168,6 +178,8 @@ impl SessionFactory for CoreFactory {
         let mcp = mcp::start(mcp_servers, configured, cwd.clone(), taken);
         Ok(session::spawn(
             Agent {
+                name: None,
+                agents: Arc::new(agents),
                 client: ModelClient::new(&self.config),
                 system,
                 tools,
