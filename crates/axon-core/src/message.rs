@@ -1,7 +1,9 @@
 //! A message of the history: what the server's API takes, and the model's
 //! reasoning before it when it was a reply.
 
-use async_openai::types::chat::ChatCompletionRequestMessage;
+use async_openai::types::chat::{
+    ChatCompletionRequestAssistantMessageContent, ChatCompletionRequestMessage,
+};
 use serde::{Deserialize, Serialize};
 
 /// A history message and, for the model's replies, what it thought first.
@@ -20,6 +22,27 @@ impl<T: Into<ChatCompletionRequestMessage>> From<T> for Message {
         Self {
             message: message.into(),
             reasoning: None,
+        }
+    }
+}
+
+impl Message {
+    /// The text of a reply from the model; `None` for any other message,
+    /// or a reply with no text.
+    pub(crate) fn assistant_text(&self) -> Option<String> {
+        let ChatCompletionRequestMessage::Assistant(reply) = &self.message else {
+            return None;
+        };
+        match reply.content.as_ref()? {
+            ChatCompletionRequestAssistantMessageContent::Text(text) => Some(text.clone()),
+            ChatCompletionRequestAssistantMessageContent::Array(parts) => Some(
+                serde_json::to_value(parts)
+                    .ok()?
+                    .as_array()?
+                    .iter()
+                    .filter_map(|part| part["text"].as_str())
+                    .collect(),
+            ),
         }
     }
 }

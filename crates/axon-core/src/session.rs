@@ -48,7 +48,7 @@ async fn run(
 ) {
     let (_, started) = tokio::join!(agent.context.ask(), mcp);
     agent.tools.extend(started.schemas);
-    agent.mcp = started.mcp;
+    agent.mcp = std::sync::Arc::new(started.mcp);
     let tokens = agent.context.limit();
     if events.send(Event::ContextLimit { tokens }).await.is_err() {
         return;
@@ -89,13 +89,15 @@ async fn run(
 
     let mut history = saved.history;
     let mut last_call = 0;
-    // Background commands that ended since the last prompt, for the model.
+    // Background commands and tasks that ended since the last prompt, for
+    // the model.
     let mut notices = Vec::new();
     let mut finished = agent.background.receiver().expect("the session's receiver");
+    let mut tasks = agent.tasks.receiver().expect("the session's receiver");
 
     loop {
-        // Between turns only: a command that ends during a turn is reported
-        // after it.
+        // Between turns only: a command or task that ends during a turn is
+        // reported after it.
         let command = tokio::select! {
             biased;
             Some(id) = finished.recv() => {
@@ -104,6 +106,13 @@ async fn run(
                     if events.send(finished.event()).await.is_err() {
                         return;
                     }
+                }
+                continue;
+            }
+            Some(task) = tasks.recv() => {
+                notices.push(task.notice());
+                if events.send(task.event()).await.is_err() {
+                    return;
                 }
                 continue;
             }
@@ -290,7 +299,7 @@ async fn compact_now(
 }
 
 /// The user message for prompt `text`: the notices of background commands
-/// that ended first, then the prompt.
+/// and tasks that ended first, then the prompt.
 fn with_notices(notices: &[String], text: String) -> String {
     if notices.is_empty() {
         return text;
@@ -331,7 +340,7 @@ async fn turn(
             .turn(
                 history,
                 &turn_events,
-                &mut answers,
+                Some(&mut answers),
                 last_call,
                 &cancel,
                 &mut compacted,

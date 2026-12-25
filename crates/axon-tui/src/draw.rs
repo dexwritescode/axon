@@ -87,6 +87,20 @@ fn committed(line: &Committed, width: u16, diff_rows: usize) -> Paragraph<'stati
             return Paragraph::new(Line::from(line).fg(theme::MUTED));
         }
         Committed::Plan(steps) => return plan(steps),
+        Committed::Finished {
+            title,
+            failed,
+            text,
+        } => {
+            let color = if *failed { theme::ERROR } else { theme::TOOL };
+            let mut lines = vec![Line::from(format!("  ◆   {title}")).fg(color).bold()];
+            lines.extend(
+                text.trim_end()
+                    .lines()
+                    .map(|line| Line::from(format!("{INDENT}{line}"))),
+            );
+            return Paragraph::new(lines).wrap(Wrap { trim: false });
+        }
         Committed::RuleAdded(rule) => {
             let line = format!("  ✓   allowed for this session · {rule}");
             return Paragraph::new(Line::from(line).fg(theme::MUTED));
@@ -1060,6 +1074,23 @@ mod tests {
         assert_eq!(
             text(committed(&command, 80, COMMITTED_DIFF_ROWS), 80),
             ["  $   cargo test", "      --quiet"]
+        );
+    }
+
+    #[test]
+    fn a_finished_task_shows_its_title_then_its_result() {
+        let line = Committed::Finished {
+            title: "task 1 finished · check".into(),
+            failed: false,
+            text: "9 GB free\nall good\n".into(),
+        };
+        assert_eq!(
+            text(committed(&line, 80, COMMITTED_DIFF_ROWS), 80),
+            [
+                "  ◆   task 1 finished · check",
+                "      9 GB free",
+                "      all good"
+            ]
         );
     }
 

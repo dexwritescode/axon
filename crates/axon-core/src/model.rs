@@ -144,6 +144,7 @@ impl ToolCalls {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct ModelClient {
     inner: Client<OpenAIConfig>,
     model: String,

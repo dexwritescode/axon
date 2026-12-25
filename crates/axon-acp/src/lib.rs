@@ -95,6 +95,11 @@ impl Idle {
                             let _ = task_connection
                                 .send_notification(SessionNotification::new(id.clone(), update));
                         }
+                        Some(Event::TaskFinished { call, result, failed, .. }) => {
+                            let update = task_finished(call, result, failed);
+                            let _ = task_connection
+                                .send_notification(SessionNotification::new(id.clone(), update));
+                        }
                         Some(event) => events.early.push_back(event),
                         None => break,
                     },
@@ -341,6 +346,12 @@ impl Prompt<'_> {
                 Event::CommandFinished {
                     call, exit, output, ..
                 } => self.update(command_finished(call, exit, output))?,
+                Event::TaskFinished {
+                    call,
+                    result,
+                    failed,
+                    ..
+                } => self.update(task_finished(call, result, failed))?,
                 Event::ContextLimit { tokens } => events.limit = tokens,
                 // ACP's usage update needs the context size too.
                 Event::ContextUsed { tokens } => {
@@ -589,6 +600,19 @@ fn command_finished(call: u64, exit: Exit, output: String) -> SessionUpdate {
         .status(status)
         .content(vec![ToolCallContent::from(text)])
         .raw_output(serde_json::json!({ "exit": exit }));
+    SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(call.to_string(), fields))
+}
+
+/// A background task's end, as an update of its `start_task` call.
+fn task_finished(call: u64, result: String, failed: bool) -> SessionUpdate {
+    let status = if failed {
+        ToolCallStatus::Failed
+    } else {
+        ToolCallStatus::Completed
+    };
+    let fields = ToolCallUpdateFields::new()
+        .status(status)
+        .content(vec![ToolCallContent::from(result)]);
     SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(call.to_string(), fields))
 }
 
@@ -1392,6 +1416,42 @@ mod tests {
             response(pending).await.unwrap().stop_reason,
             AcpStop::EndTurn
         );
+    }
+
+    #[tokio::test]
+    async fn a_background_task_ending_between_turns_updates_its_start_task_call() {
+        let mut test = start(Answer::Allow).await;
+        let pending = test.prompt(&["check"]);
+        test.core.next().await;
+        let end = Event::TurnEnded {
+            stop: StopReason::EndTurn,
+        };
+        test.core.send(end).await;
+        response(pending).await.unwrap();
+
+        for (failed, status) in [
+            (false, ToolCallStatus::Completed),
+            (true, ToolCallStatus::Failed),
+        ] {
+            let finished = Event::TaskFinished {
+                id: 1,
+                call: 4,
+                task: "check the memory".into(),
+                result: "9 GB free".into(),
+                failed,
+            };
+            test.core.send(finished).await;
+
+            let SessionUpdate::ToolCallUpdate(update) = next_update(&mut test).await else {
+                panic!("not a tool call update");
+            };
+            assert_eq!(update.tool_call_id.to_string(), "4");
+            assert_eq!(update.fields.status, Some(status));
+            assert_eq!(
+                update.fields.content,
+                Some(vec![ToolCallContent::from("9 GB free")])
+            );
+        }
     }
 
     #[tokio::test]

@@ -38,6 +38,10 @@ The model can ask you something mid-turn (its `ask_user` tool). The question sho
 
 When the model sets a [plan](plan.md) (its `update_plan` tool), the history shows it instead of the tool call: a line per step, `☑` done, `◐` in progress, `☐` to do. Each update shows the whole plan again.
 
+## Background commands and tasks
+
+When a [background command](acp.md#background-commands) or [task](tasks.md) ends, the history shows a line with how it ended, `◆ command 1 exited with 2 · make` or `◆ task 1 finished · <task>`, then its last lines or its result. The model hears of it with your next prompt.
+
 ## Rejections with a reason
 
 Rejecting a change with N shows the rejected tool as `✗` and puts the reason in the history as your own line, then the turn goes on: the model hears why and can put it right in the same turn. The reason reaches the model as a tool result, which a resumed session doesn't replay, so after resuming the line isn't shown; the model still has it.

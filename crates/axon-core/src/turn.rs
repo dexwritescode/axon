@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::pin::pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
@@ -26,6 +26,7 @@ use crate::mcp::Mcp;
 use crate::message::Message;
 use crate::model::{Delta, ModelClient, RequestPause, ServerError, ToolCall, ToolCalls};
 use crate::permissions::{Decision, Permissions, Rule, always, runs_unasked};
+use crate::tasks::{TASK_PROMPT, Tasks};
 use crate::tools::{self, Action, Printed, Seen};
 
 const CANCELLED: &str = "cancelled by user";
@@ -69,14 +70,17 @@ pub(crate) struct Agent {
     pub(crate) system: String,
     /// The tools offered to the model; it can't run any other.
     pub(crate) tools: Vec<ChatCompletionTools>,
-    /// Runs the offered tools that come from MCP servers.
-    pub(crate) mcp: Mcp,
+    /// Runs the offered tools that come from MCP servers; shared with the
+    /// session's background tasks.
+    pub(crate) mcp: Arc<Mcp>,
     /// Which file writes and commands run or are refused without asking.
     pub(crate) permissions: Permissions,
-    /// What calls no rule decides do; starts as `permissions.mode`.
-    pub(crate) mode: Mutex<PermissionMode>,
-    /// Allow rules the user added with "always", after `permissions.allow`.
-    pub(crate) added: Mutex<Vec<Rule>>,
+    /// What calls no rule decides do; starts as `permissions.mode`. Shared
+    /// with the session's background tasks, so a switch applies to them too.
+    pub(crate) mode: Arc<Mutex<PermissionMode>>,
+    /// Allow rules the user added with "always", after `permissions.allow`;
+    /// shared like `mode`.
+    pub(crate) added: Arc<Mutex<Vec<Rule>>>,
     /// Model requests per prompt before the turn stops; `None` means no
     /// limit.
     pub(crate) max_requests: Option<usize>,
@@ -97,10 +101,12 @@ pub(crate) struct Agent {
     pub(crate) keep_exchanges: usize,
     /// Which of the model's reasoning goes back to it.
     pub(crate) reasoning_history: ReasoningHistory,
-    /// The model's context size.
-    pub(crate) context: Context,
+    /// The model's context size; shared with the session's background tasks.
+    pub(crate) context: Arc<Context>,
     /// The model's plan as it last set it; empty without one.
     pub(crate) plan: Mutex<Vec<Step>>,
+    /// Tasks started with `start_task`, running on across turns.
+    pub(crate) tasks: Tasks,
 }
 
 /// A request's size in tokens, its prompt and reply, as the server measured
@@ -121,6 +127,8 @@ impl Agent {
     /// tool calls not yet run are answered with "cancelled by user".
     /// File changes, commands and questions wait for an answer on `answers`; a
     /// rejection ends the turn, so the user can say what they want instead.
+    /// Without `answers` (a background task), a call that would ask is
+    /// refused instead.
     /// A reply with neither text nor tool calls is answered once, telling the
     /// model so, before the next request; a second one in a row ends the turn.
     /// Each tool call takes the next id after `last_call`, which the session
@@ -129,7 +137,7 @@ impl Agent {
         &self,
         history: &mut Vec<Message>,
         events: &mpsc::Sender<Event>,
-        answers: &mut mpsc::UnboundedReceiver<Answer>,
+        mut answers: Option<&mut mpsc::UnboundedReceiver<Answer>>,
         last_call: &mut u64,
         cancel: &CancellationToken,
         compacted: &mut Option<Summary>,
@@ -281,7 +289,7 @@ impl Agent {
                     *last_call += 1;
                     let asking = Asking {
                         id: *last_call,
-                        answers: &mut *answers,
+                        answers: answers.as_deref_mut(),
                         cancel,
                     };
                     let outcome = self.run_tool(&call, events, asking).await?;
@@ -517,6 +525,12 @@ impl Agent {
                         },
                     }
                 }
+                Ok(Action::Run(run)) if run.background() && !self.offers("command_output") => {
+                    Outcome::failed(
+                        "background commands can't be started here; run it without background"
+                            .into(),
+                    )
+                }
                 Ok(Action::Run(run)) if run.background() => {
                     match self
                         .permit(&call.name, run.change(), &mut asking, events)
@@ -562,6 +576,13 @@ impl Agent {
                     events.send(Event::Plan { steps }).await?;
                     Outcome::output("Plan updated.".into())
                 }
+                Ok(Action::StartTask { task }) => {
+                    let number = self.tasks.start(self.for_task(), task, id);
+                    Outcome::output(format!(
+                        "Started background task {number}. You'll be told its result before \
+                         the user's next message after it ends."
+                    ))
+                }
                 Ok(Action::Ask { question }) => match asking.question(question, events).await? {
                     Some(Some(answer)) => Outcome::output(answer),
                     Some(None) => Outcome::output(NO_ANSWER.into()),
@@ -577,6 +598,33 @@ impl Agent {
             })
             .await?;
         Ok(outcome)
+    }
+
+    /// An agent for a background task: the same model, folder, MCP servers,
+    /// rules and mode, with the task's line added to the system prompt and
+    /// its own tools (`tools::for_task`), files seen, plan and size.
+    pub(crate) fn for_task(&self) -> Agent {
+        Agent {
+            client: self.client.clone(),
+            cwd: self.cwd.clone(),
+            system: format!("{}\n\n{TASK_PROMPT}", self.system),
+            tools: tools::for_task(&self.tools),
+            mcp: Arc::clone(&self.mcp),
+            permissions: self.permissions.clone(),
+            mode: Arc::clone(&self.mode),
+            added: Arc::clone(&self.added),
+            max_requests: self.max_requests,
+            request_pause: self.request_pause,
+            retry_waits: self.retry_waits,
+            seen: Mutex::default(),
+            background: Background::default(),
+            used: Mutex::default(),
+            keep_exchanges: self.keep_exchanges,
+            reasoning_history: self.reasoning_history,
+            context: Arc::clone(&self.context),
+            plan: Mutex::default(),
+            tasks: Tasks::default(),
+        }
     }
 
     /// Switch to `mode` for the calls decided from now on; the event that
@@ -611,6 +659,7 @@ impl Agent {
             Decision::Deny(rule) => Err(Outcome::denied(&rule)),
             Decision::Allow => Ok(()),
             Decision::Ask if self.mcp.allows(tool) || runs_unasked(mode, &change) => Ok(()),
+            Decision::Ask if asking.answers.is_none() => Err(Outcome::needs_approval()),
             Decision::Ask => {
                 let texts = offered.iter().map(Rule::to_string).collect();
                 match asking.ask(change, texts, events).await? {
@@ -700,6 +749,16 @@ impl Outcome {
         }
     }
 
+    /// The call would ask the user, and nobody can be asked (a background
+    /// task): it didn't run.
+    fn needs_approval() -> Self {
+        Self::failed(
+            "needs approval, which a background task can't ask for; do it another way or \
+             say so in your result"
+                .into(),
+        )
+    }
+
     /// The turn was cancelled while the tool ran.
     fn cancelled() -> Self {
         Self {
@@ -775,7 +834,8 @@ impl Outcome {
 /// One tool call that may ask the user: its id and where answers come from.
 struct Asking<'a> {
     id: u64,
-    answers: &'a mut mpsc::UnboundedReceiver<Answer>,
+    /// None: nobody can be asked.
+    answers: Option<&'a mut mpsc::UnboundedReceiver<Answer>>,
     cancel: &'a CancellationToken,
 }
 
@@ -820,12 +880,15 @@ impl Asking<'_> {
         event: Event,
         events: &mpsc::Sender<Event>,
     ) -> Result<Option<UserReply>> {
+        let Some(answers) = self.answers.as_deref_mut() else {
+            return Ok(None);
+        };
         events.send(event).await?;
         loop {
             tokio::select! {
                 biased;
                 _ = self.cancel.cancelled() => return Ok(None),
-                answer = self.answers.recv() => match answer {
+                answer = answers.recv() => match answer {
                     Some(answer) if answer.id == self.id => return Ok(Some(answer.reply)),
                     Some(_) => {}
                     None => return Ok(None),
@@ -1695,7 +1758,7 @@ mod tests {
             .turn(
                 &mut history,
                 &events,
-                &mut answers,
+                Some(&mut answers),
                 &mut 0,
                 &CancellationToken::new(),
                 &mut None,
@@ -1758,7 +1821,7 @@ mod tests {
             let mut turn = pin!(agent.turn(
                 &mut history,
                 &events,
-                &mut approvals,
+                Some(&mut approvals),
                 &mut last_call,
                 &cancel,
                 &mut compacted,
@@ -2047,7 +2110,7 @@ mod tests {
                     deny: vec!["run_command(git push*)".parse().unwrap()],
                     ..Permissions::default()
                 },
-                mode: mode.into(),
+                mode: Arc::new(mode.into()),
                 ..agent(&server, dir.path())
             };
             let mut handle = spawn_started(agent).await;
