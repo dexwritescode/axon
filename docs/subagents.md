@@ -96,6 +96,23 @@ subagents, the two tools a background command has:
 A stopped subagent's end isn't told to the model again (no notice before the next prompt). The
 frontend still gets `SubagentFinished`, with `stopped: true`.
 
+## When axon closes
+
+Added 2026-12-25. Closing axon (or a crash) stops the subagents and commands running in the
+background; they aren't started again, since they may have done part of their work. When the session
+is resumed:
+
+- Each one that was still running shows as `◆ subagent 1 was stopped when axon closed · <task>`, and
+  the model is told with the next prompt.
+- One that ended after the last prompt the model answered is told with the next prompt too: ends are
+  saved as they happen. A command's output beyond its last lines is gone.
+- Numbers go on, so a new subagent never takes the number of an old one.
+
+In the session file these are the events `subagent_started`, `subagent_finished` and
+`subagent_lost`, and the same for `command_`. A turn cut off by a crash isn't saved, so nor is what it
+started. A session saved before this version has no `_started` events, so nothing is told for its
+lost work.
+
 ## Asking from the background
 
 A background subagent's approval requests and questions wait in the session until no turn runs, and
@@ -104,8 +121,7 @@ the subagent waits with them. Then the frontend gets the oldest as an `ApprovalR
 
 - **A prompt sent instead of an answer** withdraws the request: it isn't a no, and it's sent again
   after that turn. A `/compact` does too. An answer that comes meanwhile is ignored.
-- **"Always"** adds the rule to the session at once; it's saved with the next turn, so it holds after
-  resuming.
+- **"Always"** adds the rule to the session and saves it at once, so it holds after resuming.
 - **Rejecting without a reason** ends the subagent, which fails with, for example, `the user rejected
   run_command` and the command. With a reason, it hears it and goes on.
 - **Stopping the subagent** drops its request.

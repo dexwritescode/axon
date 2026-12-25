@@ -88,6 +88,14 @@ impl Turn {
         }
     }
 
+    /// Events that came between turns.
+    pub(crate) fn between(events: Vec<Event>) -> Self {
+        Self {
+            events,
+            ..Self::default()
+        }
+    }
+
     /// Keep an event to redraw, joining deltas; progress events aren't kept.
     pub(crate) fn record(&mut self, event: &Event) {
         match (self.events.last_mut(), event) {

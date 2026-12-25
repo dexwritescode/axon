@@ -129,6 +129,9 @@ pub enum Event {
     Error { message: String },
     /// The turn started by the last `Prompt` is over.
     TurnEnded { stop: StopReason },
+    /// Tool call `call` started background command `id`; numbers go on from
+    /// one run of a session to the next.
+    CommandStarted { id: u64, call: u64, command: String },
     /// Background command `id`, started by tool call `call`, has ended:
     /// `command` exited with `exit`, and `output` holds its last lines. Sent
     /// only between turns; the model hears of it with the next prompt.
@@ -153,6 +156,15 @@ pub enum Event {
         #[serde(default)]
         stopped: bool,
     },
+    /// Tool call `call` started background subagent `id`; numbers go on from
+    /// one run of a session to the next.
+    SubagentStarted { id: u64, call: u64, task: String },
+    /// Background command `id` was still running when axon closed, which
+    /// stopped it. Found out when the session is resumed, and part of its
+    /// `History`; the model hears of it with the next prompt.
+    CommandLost { id: u64, command: String },
+    /// The same for background subagent `id`.
+    SubagentLost { id: u64, task: String },
     /// What a resumed session showed before, in order; sent after
     /// `ContextLimit` and `ContextUsed`, only when there is something.
     #[serde(skip)]
@@ -612,6 +624,36 @@ mod tests {
             },
             json!({"type": "subagent_finished", "id": 1, "call": 4, "task": "check",
                 "result": "fine", "failed": false, "stopped": false}),
+        );
+        same(
+            Event::CommandStarted {
+                id: 1,
+                call: 4,
+                command: "make".into(),
+            },
+            json!({"type": "command_started", "id": 1, "call": 4, "command": "make"}),
+        );
+        same(
+            Event::SubagentStarted {
+                id: 1,
+                call: 4,
+                task: "check".into(),
+            },
+            json!({"type": "subagent_started", "id": 1, "call": 4, "task": "check"}),
+        );
+        same(
+            Event::CommandLost {
+                id: 1,
+                command: "make".into(),
+            },
+            json!({"type": "command_lost", "id": 1, "command": "make"}),
+        );
+        same(
+            Event::SubagentLost {
+                id: 1,
+                task: "check".into(),
+            },
+            json!({"type": "subagent_lost", "id": 1, "task": "check"}),
         );
     }
 

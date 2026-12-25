@@ -427,7 +427,11 @@ impl Prompt<'_> {
                 | Event::History { .. }
                 | Event::ToolCallStreaming { .. }
                 | Event::Usage(_)
-                | Event::Paused { .. } => {}
+                | Event::Paused { .. }
+                | Event::CommandStarted { .. }
+                | Event::SubagentStarted { .. }
+                | Event::CommandLost { .. }
+                | Event::SubagentLost { .. } => {}
                 // ACP session modes and "always" options come later.
                 Event::ModeChanged { .. } | Event::RuleAdded { .. } => {}
             }
