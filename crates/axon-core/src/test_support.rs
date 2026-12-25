@@ -133,9 +133,10 @@ pub(crate) fn agent(server: &MockServer, cwd: &Path) -> Agent {
         background: Default::default(),
         used: Default::default(),
         plan: Default::default(),
+        tasks: Default::default(),
         keep_exchanges: 1,
         reasoning_history: Default::default(),
-        context: Context::fixed(None),
+        context: Context::fixed(None).into(),
     }
 }
 
@@ -252,7 +253,7 @@ async fn spawn_mcp_saving(
         commands,
         events: mut all,
     } = {
-        agent.context = context;
+        agent.context = context.into();
         crate::session::spawn(agent, mcp, store, saved)
     };
     assert_eq!(

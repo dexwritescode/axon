@@ -33,7 +33,7 @@ Every field is optional.
 | `instructions_exclude_scopes` | `["user"]` leaves out the [user's instructions](configuration.md#user-instructions), `~/.axon/AGENTS.md` |
 | `permissions` | Rules for which file writes and commands run or are refused without asking, and the mode for the rest; see below |
 
-The built-in tools are `read_file`, `list_dir`, `grep`, `find`, `write_file`, `edit_file`, `run_command`, `update_plan` and `ask_user`. `command_output` and `stop_command` come with `run_command`: they show a [background command](acp.md#background-commands)'s output and stop one. `ask_user` lets the model ask the user a question mid-turn and get the answer back; see [Questions](tui.md#questions) in the TUI. Over ACP it's a form the editor shows ([ACP](acp.md#questions)); in evals the model always gets "The user didn't answer." `update_plan` keeps the model's [plan](plan.md).
+The built-in tools are `read_file`, `list_dir`, `grep`, `find`, `write_file`, `edit_file`, `run_command`, `update_plan`, `ask_user` and `start_task`. `start_task` is offered only when `tools` lists it: it hands work to a [background task](tasks.md). `command_output` and `stop_command` come with `run_command`: they show a [background command](acp.md#background-commands)'s output and stop one. `ask_user` lets the model ask the user a question mid-turn and get the answer back; see [Questions](tui.md#questions) in the TUI. Over ACP it's a form the editor shows ([ACP](acp.md#questions)); in evals the model always gets "The user didn't answer." `update_plan` keeps the model's [plan](plan.md).
 
 ## MCP servers
 

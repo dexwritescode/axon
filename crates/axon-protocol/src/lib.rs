@@ -126,6 +126,17 @@ pub enum Event {
         exit: Exit,
         output: String,
     },
+    /// Background task `id`, started by tool call `call` (`start_task`)
+    /// with the instruction `task`, has ended: `result` is its last reply,
+    /// or the error that stopped it when `failed`. Sent only between turns;
+    /// the model hears of it with the next prompt.
+    TaskFinished {
+        id: u64,
+        call: u64,
+        task: String,
+        result: String,
+        failed: bool,
+    },
     /// What a resumed session showed before, in order; sent after
     /// `ContextLimit` and `ContextUsed`, only when there is something.
     #[serde(skip)]
@@ -562,6 +573,17 @@ mod tests {
             },
             json!({"type": "command_finished", "id": 1, "call": 4, "command": "make",
                 "exit": {"type": "code", "value": 0}, "output": "ok"}),
+        );
+        same(
+            Event::TaskFinished {
+                id: 1,
+                call: 4,
+                task: "check".into(),
+                result: "fine".into(),
+                failed: false,
+            },
+            json!({"type": "task_finished", "id": 1, "call": 4, "task": "check",
+                "result": "fine", "failed": false}),
         );
     }
 

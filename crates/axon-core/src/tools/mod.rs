@@ -89,35 +89,7 @@ pub(crate) fn schemas() -> Vec<ChatCompletionTools> {
                 "required": ["path", "old_string", "new_string"]
             }),
         ),
-        schema(
-            "run_command",
-            &format!(
-                "Run a command with {} in the working directory. The user approves every command. \
-                 stdin is closed; stdout and stderr come back together, capped at {} KB (the first {} KB \
-                 and the last {} KB). Background jobs are killed when the command exits. \
-                 With background: true, it starts the command and returns at once, so you can go on; \
-                 it runs with no timeout until it exits or the session ends. See its output meanwhile \
-                 with command_output, or stop it with stop_command; when it ends by itself, you are \
-                 told before the user's next message.",
-                shell::SHELL,
-                (shell::HEAD_BYTES + shell::TAIL_BYTES) / 1024,
-                shell::HEAD_BYTES / 1024,
-                shell::TAIL_BYTES / 1024
-            ),
-            json!({
-                "type": "object",
-                "properties": {
-                    "command": {"type": "string", "description": "The command line"},
-                    "timeout": {"type": "integer", "description": format!(
-                        "Seconds before the command is killed, 1 to {}; defaults to {}",
-                        shell::MAX_TIMEOUT_SECS,
-                        shell::DEFAULT_TIMEOUT_SECS
-                    )},
-                    "background": {"type": "boolean", "description": "Run it in the background, for commands that take long (builds, test suites, flashing); defaults to false"}
-                },
-                "required": ["command"]
-            }),
-        ),
+        run_command_schema(true),
         schema(
             "command_output",
             "How a background command (started by run_command with background: true) is doing, \
@@ -181,6 +153,21 @@ pub(crate) fn schemas() -> Vec<ChatCompletionTools> {
             }),
         ),
         schema(
+            "start_task",
+            "Start a background task: an agent of its own does the work while you and the user go \
+             on talking, and you are told its result before the user's next message after it ends. \
+             Use it for work of several steps the user can wait for, or when they ask for something \
+             in the background. The task doesn't see this conversation and can't ask the user \
+             anything, so give it everything it needs. Once it's started, just tell the user you're on it.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "task": {"type": "string", "description": "The whole instruction, standing on its own: what to do, where, and what to report"}
+                },
+                "required": ["task"]
+            }),
+        ),
+        schema(
             "ask_user",
             "Ask the user a question and wait for the answer. Use it only when you can't go on without something only the user knows; ask one short question.",
             json!({
@@ -195,18 +182,75 @@ pub(crate) fn schemas() -> Vec<ChatCompletionTools> {
 }
 
 /// The schemas of the tools in `names`, in the usual order; all of them
-/// when `names` is None. `command_output` and `stop_command` come with
-/// `run_command`.
+/// but `start_task` when `names` is None. `command_output` and
+/// `stop_command` come with `run_command`.
 pub(crate) fn enabled(names: Option<&[String]>) -> Vec<ChatCompletionTools> {
     let mut tools = schemas();
-    if let Some(names) = names {
-        let named = |name: &str| names.iter().any(|named| named == name);
-        tools.retain(|tool| match self::name(tool) {
-            "command_output" | "stop_command" => named("run_command"),
-            name => named(name),
-        });
+    match names {
+        Some(names) => {
+            let named = |name: &str| names.iter().any(|named| named == name);
+            tools.retain(|tool| match self::name(tool) {
+                "command_output" | "stop_command" => named("run_command"),
+                name => named(name),
+            });
+        }
+        None => tools.retain(|tool| self::name(tool) != "start_task"),
     }
     tools
+}
+
+/// The tools a background task gets of `tools`: no tasks of its own, no
+/// questions, and commands in the foreground only.
+pub(crate) fn for_task(tools: &[ChatCompletionTools]) -> Vec<ChatCompletionTools> {
+    tools
+        .iter()
+        .filter(|tool| {
+            !matches!(
+                self::name(tool),
+                "start_task" | "ask_user" | "command_output" | "stop_command"
+            )
+        })
+        .map(|tool| match self::name(tool) {
+            "run_command" => run_command_schema(false),
+            _ => tool.clone(),
+        })
+        .collect()
+}
+
+/// `run_command`'s schema; without `background`, it has no background
+/// commands.
+fn run_command_schema(background: bool) -> ChatCompletionTools {
+    let mut description = format!(
+        "Run a command with {} in the working directory. The user approves every command. \
+         stdin is closed; stdout and stderr come back together, capped at {} KB (the first {} KB \
+         and the last {} KB). Background jobs are killed when the command exits.",
+        shell::SHELL,
+        (shell::HEAD_BYTES + shell::TAIL_BYTES) / 1024,
+        shell::HEAD_BYTES / 1024,
+        shell::TAIL_BYTES / 1024
+    );
+    let mut parameters = json!({
+        "type": "object",
+        "properties": {
+            "command": {"type": "string", "description": "The command line"},
+            "timeout": {"type": "integer", "description": format!(
+                "Seconds before the command is killed, 1 to {}; defaults to {}",
+                shell::MAX_TIMEOUT_SECS,
+                shell::DEFAULT_TIMEOUT_SECS
+            )}
+        },
+        "required": ["command"]
+    });
+    if background {
+        description.push_str(
+            " With background: true, it starts the command and returns at once, so you can go on; \
+             it runs with no timeout until it exits or the session ends. See its output meanwhile \
+             with command_output, or stop it with stop_command; when it ends by itself, you are \
+             told before the user's next message.",
+        );
+        parameters["properties"]["background"] = json!({"type": "boolean", "description": "Run it in the background, for commands that take long (builds, test suites, flashing); defaults to false"});
+    }
+    schema("run_command", &description, parameters)
 }
 
 /// The name a schema gives its tool.
@@ -248,6 +292,8 @@ pub(crate) enum Action {
     StopCommand { id: u64 },
     /// `update_plan`: the model's whole plan, replacing the last one.
     Plan(Vec<axon_protocol::Step>),
+    /// `start_task`: run `task` in the background.
+    StartTask { task: String },
 }
 
 /// Run a tool call inside `cwd`: what it produced, or an error message for the model.
@@ -266,6 +312,10 @@ pub(crate) fn run(cwd: &Path, name: &str, args: &str) -> Result<Action, String> 
         "edit_file" => write::edit_file(cwd, &args).map(Action::Write),
         "run_command" => shell::run_command(&args).map(Action::Run),
         "ask_user" => ask(&args),
+        "start_task" => match required_str(&args, "task")?.trim() {
+            "" => Err("task must be a non-empty string".into()),
+            task => Ok(Action::StartTask { task: task.into() }),
+        },
         "update_plan" => plan::parse(&args).map(Action::Plan),
         "command_output" => command_output(&args),
         "stop_command" => Ok(Action::StopCommand {
@@ -410,7 +460,10 @@ mod tests {
             tools.iter().map(|tool| name(tool).to_string()).collect()
         };
 
-        assert_eq!(names(enabled(None)), names(schemas()));
+        let mut all = names(schemas());
+        all.retain(|name| name != "start_task");
+        assert_eq!(names(enabled(None)), all, "start_task only when named");
+        assert!(names(enabled(Some(&["start_task".into()]))) == ["start_task"]);
         assert_eq!(
             names(enabled(Some(&["grep".into(), "read_file".into()]))),
             ["read_file", "grep"]
@@ -442,6 +495,46 @@ mod tests {
         let stop = |args| run(Path::new("."), "stop_command", args);
         assert_eq!(stop(r#"{"id": 2}"#), Ok(Action::StopCommand { id: 2 }));
         assert_eq!(stop("{}"), Err("id is required".into()));
+    }
+
+    #[test]
+    fn a_task_gets_no_tasks_questions_or_background_commands() {
+        let tools = for_task(&schemas());
+        let names: Vec<&str> = tools.iter().map(name).collect();
+        for gone in ["start_task", "ask_user", "command_output", "stop_command"] {
+            assert!(!names.contains(&gone), "{gone}");
+        }
+        let ChatCompletionTools::Function(run) =
+            &tools[names.iter().position(|n| *n == "run_command").unwrap()]
+        else {
+            panic!("not a function tool");
+        };
+        let schema = run.function.parameters.as_ref().unwrap();
+        assert!(schema["properties"].get("background").is_none());
+        assert!(
+            !run.function
+                .description
+                .as_ref()
+                .unwrap()
+                .contains("background: true")
+        );
+        assert!(schema["properties"].get("timeout").is_some());
+    }
+
+    #[test]
+    fn start_task_needs_a_task() {
+        let start = |args| run(Path::new("."), "start_task", args);
+        assert_eq!(
+            start(r#"{"task": " check it "}"#),
+            Ok(Action::StartTask {
+                task: "check it".into()
+            })
+        );
+        assert_eq!(
+            start(r#"{"task": " "}"#),
+            Err("task must be a non-empty string".into())
+        );
+        assert_eq!(start("{}"), Err("task is required".into()));
     }
 
     #[test]

@@ -4,7 +4,9 @@ use std::collections::HashMap;
 use std::mem;
 use std::time::{Duration, Instant};
 
-use axon_protocol::{Change, Command, Event, Past, PermissionMode, Step, StopReason, ToolResult};
+use axon_protocol::{
+    Change, Command, Event, Exit, Past, PermissionMode, Step, StopReason, ToolResult,
+};
 use chrono::{DateTime, Local};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 
@@ -13,6 +15,8 @@ use crate::status::StatusLine;
 
 /// The tool that asks the user a question; its call shows as the question.
 const ASK_USER: &str = "ask_user";
+/// The characters of a finished task's instruction its line shows.
+const TASK_CHARS: usize = 80;
 const UPDATE_PLAN: &str = "update_plan";
 
 /// History rows one wheel notch scrolls.
@@ -227,6 +231,13 @@ pub(crate) enum Committed {
     Plan(Vec<Step>),
     /// A rule the user added with "always", for the rest of the session.
     RuleAdded(String),
+    /// A background command or task ended: what and how, then its output
+    /// or result.
+    Finished {
+        title: String,
+        failed: bool,
+        text: String,
+    },
 }
 
 /// The mode Shift+Tab switches to from `mode`.
@@ -673,8 +684,45 @@ impl App {
             }
             Event::Compacted { before, after } => vec![Committed::Compacted { before, after }],
             Event::Plan { steps } => vec![Committed::Plan(steps)],
-            // Not shown yet (todo); the model still hears of it with the next prompt.
-            Event::CommandFinished { .. } => Vec::new(),
+            // The model hears of these with the next prompt.
+            Event::CommandFinished {
+                id,
+                command,
+                exit,
+                output,
+                ..
+            } => {
+                let ending = match exit {
+                    Exit::Code(code) => format!("exited with {code}"),
+                    Exit::Killed => "was killed".into(),
+                    Exit::TimedOut { secs } => format!("timed out after {secs} s"),
+                    Exit::Cancelled => "was stopped".into(),
+                };
+                vec![Committed::Finished {
+                    title: format!("command {id} {ending} · {command}"),
+                    failed: exit != Exit::Code(0),
+                    text: output,
+                }]
+            }
+            Event::TaskFinished {
+                id,
+                task,
+                result,
+                failed,
+                ..
+            } => {
+                let ending = if failed { "failed" } else { "finished" };
+                let line = task.lines().next().unwrap_or_default();
+                let task = match line.char_indices().nth(TASK_CHARS) {
+                    Some((end, _)) => format!("{}…", &line[..end]),
+                    None => line.to_string(),
+                };
+                vec![Committed::Finished {
+                    title: format!("task {id} {ending} · {task}"),
+                    failed,
+                    text: result,
+                }]
+            }
             // Kept in the session for measuring; not shown.
             Event::Usage(_) => Vec::new(),
             Event::ModeChanged { mode } => {
@@ -1311,6 +1359,54 @@ mod tests {
         );
         assert_eq!(*activity(&app), Activity::Approving);
         assert_eq!(app.approval, Some(7));
+    }
+
+    #[test]
+    fn a_finished_command_or_task_is_shown_with_how_it_ended() {
+        let mut app = App::default();
+        assert_eq!(
+            app.on_event(Event::CommandFinished {
+                id: 1,
+                call: 4,
+                command: "make".into(),
+                exit: Exit::Code(2),
+                output: "boom".into(),
+            }),
+            [Committed::Finished {
+                title: "command 1 exited with 2 · make".into(),
+                failed: true,
+                text: "boom".into(),
+            }]
+        );
+        assert_eq!(
+            app.on_event(Event::TaskFinished {
+                id: 2,
+                call: 7,
+                task: "Check the memory.\nUse system_info.".into(),
+                result: "9 GB free".into(),
+                failed: false,
+            }),
+            [Committed::Finished {
+                title: "task 2 finished · Check the memory.".into(),
+                failed: false,
+                text: "9 GB free".into(),
+            }]
+        );
+        let long = Event::TaskFinished {
+            id: 3,
+            call: 9,
+            task: "x".repeat(100),
+            result: String::new(),
+            failed: true,
+        };
+        assert_eq!(
+            app.on_event(long),
+            [Committed::Finished {
+                title: format!("task 3 failed · {}…", "x".repeat(TASK_CHARS)),
+                failed: true,
+                text: String::new(),
+            }]
+        );
     }
 
     #[test]

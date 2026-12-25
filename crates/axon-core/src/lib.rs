@@ -16,12 +16,14 @@ mod permissions;
 mod prompt;
 mod session;
 mod store;
+mod tasks;
 #[cfg(test)]
 mod test_support;
 mod tools;
 mod turn;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axon_protocol::{McpServer, Resume, SessionError, SessionFactory, SessionHandle};
@@ -171,7 +173,7 @@ impl SessionFactory for CoreFactory {
                 mcp: Default::default(),
                 cwd,
                 permissions: self.agent.permissions.clone(),
-                mode: self.agent.permissions.mode.into(),
+                mode: Arc::new(self.agent.permissions.mode.into()),
                 added: Default::default(),
                 max_requests: self.config.max_turn_requests,
                 request_pause: self.config.request_pause,
@@ -180,15 +182,16 @@ impl SessionFactory for CoreFactory {
                 background: Default::default(),
                 used: Default::default(),
                 plan: Default::default(),
+                tasks: Default::default(),
                 keep_exchanges: self.config.compact_keep_exchanges,
                 reasoning_history: self.config.reasoning_history,
-                context: Context::new(Box::new(move || {
+                context: Arc::new(Context::new(Box::new(move || {
                     let (http, base_url) = (http.clone(), base_url.clone());
                     let (api_key, model) = (api_key.clone(), model.clone());
                     Box::pin(async move {
                         context::discover(&http, backend, &base_url, &api_key, &model).await
                     })
-                })),
+                }))),
             },
             mcp,
             store,
