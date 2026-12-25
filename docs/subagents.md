@@ -1,8 +1,9 @@
 # Subagents
 
 **Status:** Built 2026-12-24 as background tasks (`start_task`), renamed and extended 2026-12-25:
-`run_subagent`, waiting for the report by default. Tested by tool, session, TUI and ACP tests, and
-live against a local model through the real binary.
+`run_subagent`, waiting for the report by default. Background subagents ask the user since
+2026-12-25. Tested by tool, session, TUI and ACP tests, and live against a local model through the
+real binary.
 
 The model can hand work to a subagent with its `run_subagent` tool: an agent of its own with a
 fresh context and the session's tools, under the same permissions. Only its report comes back, so
@@ -33,20 +34,21 @@ The subagent is the same either way. What differs is the conversation's side:
 It runs with:
 
 - the same model, working directory and MCP servers as the session;
-- the profile's system prompt, plus a line saying it's a subagent, can't ask the user anything, and
-  its last reply is its report, which goes back to the agent that asked;
+- the profile's system prompt, plus a line saying it's a subagent, should ask the user only what it
+  can't find out, and its last reply is its report, which goes back to the agent that asked;
 - the task as its first message;
 - its own history, plan, files seen and request limit (`AXON_MAX_TURN_REQUESTS`).
 
-Its tools are the session's, minus `run_subagent` (one level deep), `ask_user`, `command_output`
-and `stop_command`. `run_command` runs in the foreground only, with its usual timeout; a call with
+Its tools are the session's, minus `run_subagent` (one level deep), `command_output` and
+`stop_command`. `run_command` runs in the foreground only, with its usual timeout; a call with
 `background: true` is refused.
 
 **Its report** is its last reply; a long one keeps its first 8 KB and last 4 KB. A subagent that
 fails (a model error, the request limit, a reply cut off at the token limit, no reply at all)
 reports why instead, and a waiting call fails with it.
 
-Its steps aren't shown or saved; only its approval requests and its report are.
+Its steps aren't shown or saved; only its approval requests, its questions (`ask_user`) and
+its report are.
 
 ## Permissions
 
@@ -58,10 +60,10 @@ each call comes up, so switching it (Shift+Tab in the TUI) applies to running su
   prompt, an ACP permission request). "Always" adds the rule to the session. Rejecting without a
   reason stops the subagent and ends the turn, so the user can say what they want instead;
   rejecting with a reason lets the subagent hear it and go on.
-- **In the background:** nobody can answer, so a call that would ask is refused: the model is told
-  it needs approval, which a background subagent can't ask for. In `ask` mode it runs only what
-  the rules allow and the read-only tools; in `auto` mode, or with the
-  [unattended profile](profiles.md#permissions), only deny rules stop it.
+- **In the background:** it asks the user too, but only between turns
+  ([below](#asking-from-the-background)).
+
+Its questions (`ask_user`) reach the user the same way.
 
 Cancelling the turn stops a waiting subagent. A background one stops when the session ends.
 
@@ -83,6 +85,8 @@ subagents, the two tools a background command has:
   Latest step: run_command `tests/bringup.sh` · running for 40s.
   ```
 
+  A step that waits for the user says so: `· waiting for the user's approval` (or `answer`).
+
   Once it ended: `finished after …` with its report, `failed after …: <why>`, or `was stopped
   after …` with its plan and latest step. Read-only; no approval.
 - **`stop_subagent {id}`**: stops it (its model request is dropped and a command it runs is killed),
@@ -91,6 +95,28 @@ subagents, the two tools a background command has:
 
 A stopped subagent's end isn't told to the model again (no notice before the next prompt). The
 frontend still gets `SubagentFinished`, with `stopped: true`.
+
+## Asking from the background
+
+A background subagent's approval requests and questions wait in the session until no turn runs, and
+the subagent waits with them. Then the frontend gets the oldest as an `ApprovalRequested` or
+`QuestionAsked` event with `subagent` set to its number; the next one comes once that is answered.
+
+- **A prompt sent instead of an answer** withdraws the request: it isn't a no, and it's sent again
+  after that turn. A `/compact` does too. An answer that comes meanwhile is ignored.
+- **"Always"** adds the rule to the session at once; it's saved with the next turn, so it holds after
+  resuming.
+- **Rejecting without a reason** ends the subagent, which fails with, for example, `the user rejected
+  run_command` and the command. With a reason, it hears it and goes on.
+- **Stopping the subagent** drops its request.
+
+In the TUI, `◆ subagent 1 asks:` comes before the change or question, and the keys work as in a
+turn, but Esc puts the request off until after your next prompt. One that comes while you're typing
+waits until you send or clear the input, so your typing can't answer it.
+
+Over ACP it's a `session/request_permission` or `elicitation/create` between prompts, with `Subagent
+1: ` before the title or question. A client that answers `cancelled` puts it off until after the next
+prompt; so does sending a prompt while it's open, and the client should then close it.
 
 ## In the background
 

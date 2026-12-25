@@ -211,7 +211,7 @@ async fn step(
                 Some(Vec::new())
             }
             Some(Action::Submit(prompt)) => Some(vec![submit(commands, &prompt).await?]),
-            None => Some(Vec::new()),
+            None => Some(app.show_held()),
         },
         Input::Mouse(mouse) => {
             app.on_mouse(mouse);

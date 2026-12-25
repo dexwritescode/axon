@@ -547,6 +547,7 @@ mod tests {
                 id: 1,
                 change: asked,
                 always: vec![],
+                subagent: None,
             }),
             "{approved:?}"
         );

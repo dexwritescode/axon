@@ -1,5 +1,6 @@
 //! One conversation: a task that owns the history and runs a turn per prompt.
 
+use std::collections::VecDeque;
 use std::pin::pin;
 
 use anyhow::Result;
@@ -12,7 +13,8 @@ use crate::compact::{Plan, Summary, has_exchange};
 use crate::mcp::Started;
 use crate::message::Message;
 use crate::store::{Saved, Store, Turn};
-use crate::turn::{Agent, Answer, UserReply};
+use crate::subagents::{Ask, News};
+use crate::turn::{Agent, Answer};
 
 const COMMAND_BUFFER: usize = 16;
 pub(crate) const EVENT_BUFFER: usize = 64;
@@ -92,11 +94,20 @@ async fn run(
     // the model.
     let mut notices = Vec::new();
     let mut finished = agent.background.receiver().expect("the session's receiver");
-    let mut tasks = agent.subagents.receiver().expect("the session's receiver");
+    let mut subagents = agent.subagents.receiver().expect("the session's receiver");
+    // What background subagents ask the user, oldest first. The first one is
+    // `out` once the frontend has it; a turn withdraws it, and it's sent
+    // again after.
+    let mut asks: VecDeque<Ask> = VecDeque::new();
+    let mut out = false;
+    // Rules added by answers to them, to save with the next turn.
+    let mut rules = Vec::new();
 
     loop {
-        // Between turns only: a command or task that ends during a turn is
-        // reported after it.
+        if !out {
+            asks.retain(Ask::waits);
+        }
+        // Between turns only: what comes during a turn is told after it.
         let command = tokio::select! {
             biased;
             Some(id) = finished.recv() => {
@@ -108,9 +119,22 @@ async fn run(
                 }
                 continue;
             }
-            Some(task) = tasks.recv() => {
-                notices.extend(task.notice());
-                if events.send(task.event()).await.is_err() {
+            Some(news) = subagents.recv() => {
+                let event = match news {
+                    News::Asks(ask) => {
+                        asks.push_back(ask);
+                        continue;
+                    }
+                    News::Rule(event) => {
+                        rules.push(event.clone());
+                        event
+                    }
+                    News::Finished(finished) => {
+                        notices.extend(finished.notice());
+                        finished.event()
+                    }
+                };
+                if events.send(event).await.is_err() {
                     return;
                 }
                 continue;
@@ -119,7 +143,17 @@ async fn run(
                 Some(command) => command,
                 None => return,
             },
+            _ = std::future::ready(()), if !out && !asks.is_empty() => {
+                out = true;
+                if events.send(asks[0].event.clone()).await.is_err() {
+                    return;
+                }
+                continue;
+            }
         };
+        if matches!(command, Command::Prompt { .. } | Command::Compact { .. }) {
+            out = false;
+        }
         match command {
             Command::Prompt { text } => {
                 // The model may have been reloaded at another size since.
@@ -130,6 +164,9 @@ async fn run(
                     }
                 }
                 let mut record = Turn::new(text.clone());
+                for rule in rules.drain(..) {
+                    record.record(&rule);
+                }
                 let before = history.len();
                 let told = std::mem::take(&mut notices);
                 let input = with_notices(&told, text);
@@ -239,8 +276,29 @@ async fn run(
                     return;
                 }
             }
-            Command::Cancel | Command::Approval { .. } | Command::Answer { .. } => {}
+            Command::Approval {
+                id,
+                approve,
+                reason,
+                always,
+            } => {
+                let answer = Answer::approval(id, approve, reason, always);
+                give(&mut asks, &mut out, answer);
+            }
+            Command::Answer { id, answer } => {
+                give(&mut asks, &mut out, Answer::text(id, answer));
+            }
+            Command::Cancel => {}
         }
+    }
+}
+
+/// Give `answer` to the first of `asks` if it's `out` and the one answered;
+/// any other answer is an old one.
+fn give(asks: &mut VecDeque<Ask>, out: &mut bool, answer: Answer) {
+    if *out && let Some(ask) = asks.pop_front_if(|ask| ask.id == answer.id) {
+        ask.answer(answer);
+        *out = false;
     }
 }
 
@@ -334,13 +392,7 @@ async fn turn(
             Err(e) => return (Err(e), None),
         };
         let stop = agent
-            .turn(
-                history,
-                &turn_events,
-                Some(&mut answers),
-                &cancel,
-                &mut compacted,
-            )
+            .turn(history, &turn_events, &mut answers, &cancel, &mut compacted)
             .await;
         (stop, compacted)
     });
@@ -370,18 +422,10 @@ async fn turn(
                     reason,
                     always,
                 }) => {
-                    // A reason the user meant is never blank: a line of spaces
-                    // rejects as an empty one does.
-                    let reason = reason.filter(|reason| !reason.trim().is_empty());
-                    let reply = if approve {
-                        UserReply::Approve { always }
-                    } else {
-                        UserReply::Reject(reason)
-                    };
-                    let _ = answer.send(Answer { id, reply });
+                    let _ = answer.send(Answer::approval(id, approve, reason, always));
                 }
                 Some(Command::Answer { id, answer: text }) => {
-                    let _ = answer.send(Answer { id, reply: UserReply::Text(text) });
+                    let _ = answer.send(Answer::text(id, text));
                 }
                 // Not kept in the turn's record: a resumed session starts
                 // in the configured mode.

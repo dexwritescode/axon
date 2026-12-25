@@ -27,7 +27,7 @@ use crate::mcp::Mcp;
 use crate::message::Message;
 use crate::model::{Delta, ModelClient, RequestPause, ServerError, ToolCall, ToolCalls};
 use crate::permissions::{Decision, Permissions, Rule, always, runs_unasked};
-use crate::subagents::{self, Ended, SUBAGENT_PROMPT, Subagents};
+use crate::subagents::{self, Ended, SUBAGENT_PROMPT, Shown, Subagents};
 use crate::tools::{self, Action, Printed, Seen};
 
 const CANCELLED: &str = "cancelled by user";
@@ -42,6 +42,25 @@ pub(crate) const EMPTY: &str = "Your last reply was empty: no text and no tool c
 pub(crate) struct Answer {
     pub(crate) id: u64,
     pub(crate) reply: UserReply,
+}
+
+impl Answer {
+    /// The answer in `Command::Approval`'s fields. A reason the user meant is
+    /// never blank: a line of spaces rejects as an empty one does.
+    pub(crate) fn approval(id: u64, approve: bool, reason: Option<String>, always: bool) -> Self {
+        let reply = if approve {
+            UserReply::Approve { always }
+        } else {
+            UserReply::Reject(reason.filter(|reason| !reason.trim().is_empty()))
+        };
+        Self { id, reply }
+    }
+
+    /// The answer in `Command::Answer`'s fields.
+    pub(crate) fn text(id: u64, text: Option<String>) -> Self {
+        let reply = UserReply::Text(text);
+        Self { id, reply }
+    }
 }
 
 pub(crate) enum UserReply {
@@ -131,8 +150,6 @@ impl Agent {
     /// tool calls not yet run are answered with "cancelled by user".
     /// File changes, commands and questions wait for an answer on `answers`; a
     /// rejection ends the turn, so the user can say what they want instead.
-    /// Without `answers` (a background subagent), a call that would ask is
-    /// refused instead.
     /// A reply with neither text nor tool calls is answered once, telling the
     /// model so, before the next request; a second one in a row ends the turn.
     /// Each tool call takes the next id after `calls`, which the session
@@ -141,7 +158,7 @@ impl Agent {
         &self,
         history: &mut Vec<Message>,
         events: &mpsc::Sender<Event>,
-        mut answers: Option<&mut mpsc::UnboundedReceiver<Answer>>,
+        answers: &mut mpsc::UnboundedReceiver<Answer>,
         cancel: &CancellationToken,
         compacted: &mut Option<Summary>,
     ) -> Result<StopReason> {
@@ -291,7 +308,7 @@ impl Agent {
                 } else {
                     let asking = Asking {
                         id: self.calls.fetch_add(1, Ordering::Relaxed) + 1,
-                        answers: answers.as_deref_mut(),
+                        answers: &mut *answers,
                         cancel,
                     };
                     let outcome = self.run_tool(&call, events, asking).await?;
@@ -593,9 +610,8 @@ impl Agent {
                     background: false,
                 }) => {
                     let agent = self.for_subagent();
-                    let answers = asking.answers.as_deref_mut();
-                    match subagents::run(&agent, &task, asking.cancel, answers, Some(events), None)
-                        .await
+                    let shown = Shown::Turn(events);
+                    match subagents::run(&agent, &task, asking.cancel, asking.answers, shown).await
                     {
                         _ if asking.cancel.is_cancelled() => Outcome::cancelled(),
                         Ended::Report(report) => Outcome::output(report),
@@ -692,7 +708,6 @@ impl Agent {
             Decision::Deny(rule) => Err(Outcome::denied(&rule)),
             Decision::Allow => Ok(()),
             Decision::Ask if self.mcp.allows(tool) || runs_unasked(mode, &change) => Ok(()),
-            Decision::Ask if asking.answers.is_none() => Err(Outcome::needs_approval()),
             Decision::Ask => {
                 let texts = offered.iter().map(Rule::to_string).collect();
                 match asking.ask(change, texts, events).await? {
@@ -782,16 +797,6 @@ impl Outcome {
         }
     }
 
-    /// The call would ask the user, and nobody can be asked (a background
-    /// subagent): it didn't run.
-    fn needs_approval() -> Self {
-        Self::failed(
-            "needs approval, which a background subagent can't ask for; do it another way \
-             or say so in your report"
-                .into(),
-        )
-    }
-
     /// The turn was cancelled while the tool ran.
     fn cancelled() -> Self {
         Self {
@@ -867,8 +872,7 @@ impl Outcome {
 /// One tool call that may ask the user: its id and where answers come from.
 struct Asking<'a> {
     id: u64,
-    /// None: nobody can be asked.
-    answers: Option<&'a mut mpsc::UnboundedReceiver<Answer>>,
+    answers: &'a mut mpsc::UnboundedReceiver<Answer>,
     cancel: &'a CancellationToken,
 }
 
@@ -885,6 +889,7 @@ impl Asking<'_> {
             id: self.id,
             change,
             always,
+            subagent: None,
         };
         self.wait(event, events).await
     }
@@ -899,6 +904,7 @@ impl Asking<'_> {
         let event = Event::QuestionAsked {
             id: self.id,
             question,
+            subagent: None,
         };
         Ok(self.wait(event, events).await?.map(|reply| match reply {
             UserReply::Text(text) => text.filter(|text| !text.trim().is_empty()),
@@ -913,15 +919,12 @@ impl Asking<'_> {
         event: Event,
         events: &mpsc::Sender<Event>,
     ) -> Result<Option<UserReply>> {
-        let Some(answers) = self.answers.as_deref_mut() else {
-            return Ok(None);
-        };
         events.send(event).await?;
         loop {
             tokio::select! {
                 biased;
                 _ = self.cancel.cancelled() => return Ok(None),
-                answer = answers.recv() => match answer {
+                answer = self.answers.recv() => match answer {
                     Some(answer) if answer.id == self.id => return Ok(Some(answer.reply)),
                     Some(_) => {}
                     None => return Ok(None),
@@ -1791,7 +1794,7 @@ mod tests {
             .turn(
                 &mut history,
                 &events,
-                Some(&mut answers),
+                &mut answers,
                 &CancellationToken::new(),
                 &mut None,
             )
@@ -1852,7 +1855,7 @@ mod tests {
             let mut turn = pin!(agent.turn(
                 &mut history,
                 &events,
-                Some(&mut approvals),
+                &mut approvals,
                 &cancel,
                 &mut compacted,
             ));
@@ -1956,6 +1959,7 @@ mod tests {
                         new_text: "hi\n".into()
                     },
                     always: rules(&["write_file(sub/new.txt)"]),
+                    subagent: None,
                 },
                 finished(1, ToolResult::Output("wrote sub/new.txt".into())),
             ]
@@ -1989,6 +1993,7 @@ mod tests {
                     new_text: "remember the eggs\n".into()
                 },
                 always: rules(&["edit_file(notes.txt)"]),
+                subagent: None,
             }
         );
         assert_eq!(
@@ -2308,6 +2313,7 @@ mod tests {
                         background: false,
                     },
                     always: rules(&["run_command(cat notes.txt *)", "run_command(exit 2 *)"]),
+                    subagent: None,
                 },
                 finished(
                     1,
@@ -2362,6 +2368,7 @@ mod tests {
                         "run_command(cat notes.txt *)",
                         "run_command(exit 1 *)"
                     ]),
+                    subagent: None,
                 },
                 finished(1, ToolResult::Output(STARTED.into())),
                 delta("On it."),
@@ -2728,7 +2735,8 @@ mod tests {
             [
                 Event::QuestionAsked {
                     id: 1,
-                    question: "Which colour?".into()
+                    question: "Which colour?".into(),
+                    subagent: None,
                 },
                 finished(1, ToolResult::Output("blue".into())),
             ]

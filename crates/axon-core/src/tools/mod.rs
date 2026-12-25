@@ -157,8 +157,9 @@ pub(crate) fn schemas() -> Vec<ChatCompletionTools> {
             "Hand work to a subagent: an agent of its own with a fresh context and your tools, \
              under the same permissions. Use it for work that would fill your context: searches \
              across many files, explorations, self-contained changes. Only its report comes back. \
-             It doesn't see this conversation and can't ask the user anything, so give it \
-             everything it needs and say what to report. By default you wait for its report, as \
+             It doesn't see this conversation, so give it everything it needs and say what to \
+             report. The user answers its approval requests and questions directly, without you \
+             seeing them. By default you wait for its report, as \
              with any tool. With background: true it runs while you and the user go on, and you \
              are told its report before the user's next message after it ends; then just tell \
              the user you're on it.",
@@ -234,8 +235,8 @@ pub(crate) fn enabled(names: Option<&[String]>) -> Vec<ChatCompletionTools> {
     tools
 }
 
-/// The tools a subagent gets of `tools`: no subagents of its own, no
-/// questions, and commands in the foreground only.
+/// The tools a subagent gets of `tools`: no subagents of its own, and
+/// commands in the foreground only.
 pub(crate) fn for_subagent(tools: &[ChatCompletionTools]) -> Vec<ChatCompletionTools> {
     tools
         .iter()
@@ -245,7 +246,6 @@ pub(crate) fn for_subagent(tools: &[ChatCompletionTools]) -> Vec<ChatCompletionT
                 "run_subagent"
                     | "subagent_status"
                     | "stop_subagent"
-                    | "ask_user"
                     | "command_output"
                     | "stop_command"
             )
@@ -558,12 +558,13 @@ mod tests {
     }
 
     #[test]
-    fn a_subagent_gets_no_subagents_questions_or_background_commands() {
+    fn a_subagent_gets_no_subagents_or_background_commands() {
         let tools = for_subagent(&schemas());
         let names: Vec<&str> = tools.iter().map(name).collect();
-        for gone in ["run_subagent", "ask_user", "command_output", "stop_command"] {
+        for gone in ["run_subagent", "command_output", "stop_command"] {
             assert!(!names.contains(&gone), "{gone}");
         }
+        assert!(names.contains(&"ask_user"));
         let ChatCompletionTools::Function(run) =
             &tools[names.iter().position(|n| *n == "run_command").unwrap()]
         else {

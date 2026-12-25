@@ -36,16 +36,19 @@ const INPUT_ROWS: usize = 5;
 /// The y/n prompt, in parts of one colour each.
 /// `[y] accept`, `[a] always: <rules>` when the core offers rules, then
 /// `[n] reject` and how to cancel.
-fn approval_prompt(always: &[String]) -> Line<'static> {
+fn approval_prompt(always: &[String], esc: &str) -> Line<'static> {
     let mut spans = vec![Span::from("  [y] accept").fg(theme::ACCEPT).bold()];
     if !always.is_empty() {
         spans.push(Span::from("  [a] always: ").fg(theme::ACCEPT).bold());
         spans.push(Span::from(always.join(", ")).fg(theme::ACCEPT));
     }
     spans.push(Span::from("  [n] reject").fg(theme::REJECT).bold());
-    spans.push(Span::from("  · Esc cancels").fg(theme::MUTED));
+    spans.push(Span::from(format!("  · Esc {esc}")).fg(theme::MUTED));
     Line::from(spans)
 }
+
+/// What Esc does to a background subagent's request.
+const ASK_LATER: &str = "to be asked later";
 
 const LOGO: [&str; 6] = [
     " █████╗ ██╗  ██╗ ██████╗ ███╗   ██╗",
@@ -116,6 +119,10 @@ fn committed(line: &Committed, width: u16, diff_rows: usize) -> Paragraph<'stati
         }
         Committed::Change(Change::RunCommand { command, .. }) => ("  $   ", theme::INPUT, command),
         Committed::Question(question) => ("  ?   ", theme::AGENT, question),
+        Committed::Asks(id) => {
+            let line = format!("  ◆   subagent {id} asks:");
+            return Paragraph::new(Line::from(line).fg(theme::AGENT).bold());
+        }
         Committed::Change(Change::CallTool { tool, args }) => {
             return tool_line("  →   ", theme::INPUT, tool, &preview(args));
         }
@@ -226,7 +233,13 @@ pub(crate) fn screen(frame: &mut Frame, app: &App, history: &[Committed]) -> Vie
     let input_width = width.saturating_sub(PROMPT.len() + 1).max(1);
     let mut input_top = app.view.input_top;
     let (input, cursor) = match app.approval {
-        Some(_) => (vec![approval_prompt(&app.always)], None),
+        Some(_) => {
+            let esc = match app.turn {
+                Some(_) => "cancels",
+                None => ASK_LATER,
+            };
+            (vec![approval_prompt(&app.always, esc)], None)
+        }
         None => {
             let (lines, cursor, top) = input(&app.input, input_width, input_top);
             input_top = top;
@@ -264,10 +277,11 @@ pub(crate) fn screen(frame: &mut Frame, app: &App, history: &[Committed]) -> Vie
         input_top,
         ..history_pane(frame, history_area, app, history)
     };
-    let activity_line = match (&app.turn, &app.finished) {
-        (Some(turn), _) => activity(turn),
-        (None, Some(finished)) => finished_line(finished),
-        (None, None) => Line::default(),
+    let activity_line = match (&app.turn, asked(app), &app.finished) {
+        (Some(turn), ..) => activity(turn),
+        (None, Some(text), _) => status(theme::AGENT, '◆', text),
+        (None, None, Some(finished)) => finished_line(finished),
+        (None, None, None) => Line::default(),
     };
     frame.render_widget(activity_line, activity_area);
     let separator = Line::from("─".repeat(width)).fg(theme::MUTED);
@@ -291,8 +305,12 @@ pub(crate) fn screen(frame: &mut Frame, app: &App, history: &[Committed]) -> Vie
 /// past that, `app.scroll` picks the rows shown.
 fn history_pane(frame: &mut Frame, area: Rect, app: &App, history: &[Committed]) -> View {
     let mut items = vec![logo()];
-    // The change waiting for approval is the last line; show all of it.
-    let pending = app.approval.map(|_| history.len().saturating_sub(1));
+    // The change waiting for approval is the last one; show all of it.
+    let pending = app.approval.and_then(|_| {
+        history
+            .iter()
+            .rposition(|line| matches!(line, Committed::Change(_)))
+    });
     items.extend(history.iter().enumerate().map(|(i, line)| {
         let diff_rows = if Some(i) == pending {
             usize::MAX
@@ -412,6 +430,27 @@ fn activity(turn: &Turn) -> Line<'static> {
         Activity::Cancelling => "Cancelling…".into(),
     };
     status(theme::AGENT, spinner, text)
+}
+
+/// The activity row while a background subagent asks, between turns.
+fn asked(app: &App) -> Option<String> {
+    if app.held.is_some() {
+        return Some("A subagent asks something · send or clear the input to see it".into());
+    }
+    let id = app.asker?;
+    if app.approval.is_some() {
+        Some(format!("Subagent {id} waits for approval"))
+    } else if app.reason.is_some() {
+        Some(format!(
+            "Why was it rejected? · Enter sends · Esc {ASK_LATER}"
+        ))
+    } else if app.question.is_some() {
+        Some(format!(
+            "Subagent {id} waits for your answer · Enter sends · Esc {ASK_LATER}"
+        ))
+    } else {
+        None
+    }
 }
 
 /// The activity row once a turn has ended.
@@ -749,6 +788,7 @@ mod tests {
         let mut app = status_app("");
         app.approval = Some(7);
         app.always = vec!["run_command(cargo test *)".into()];
+        app.turn = Some(busy_turn());
         let screen = render(&app, &[], 80, 14);
 
         assert_eq!(
@@ -1011,6 +1051,7 @@ mod tests {
                 new_text: (1..=30).map(|n| format!("{n}\n")).collect(),
             },
             always: vec![],
+            subagent: None,
         });
 
         let screen = render(&app, &history, 40, 40);
@@ -1123,12 +1164,46 @@ mod tests {
     }
 
     #[test]
+    fn a_background_subagents_request_names_it_and_keeps_its_whole_diff() {
+        let mut app = app("", "");
+        let new_text: String = (0..30).map(|n| format!("line {n}\n")).collect();
+        let mut history = app.on_event(axon_protocol::Event::ApprovalRequested {
+            id: 7,
+            change: Change::WriteFile {
+                path: "a.txt".into(),
+                old_text: None,
+                new_text,
+            },
+            always: vec![],
+            subagent: Some(1),
+        });
+        // Something else ends while it waits.
+        history.push(Committed::Finished {
+            title: "command 1 exited with 0 · make".into(),
+            failed: false,
+            text: String::new(),
+        });
+
+        let screen = render(&app, &history, 100, 60);
+
+        let text = screen.rows.join("\n");
+        assert!(text.contains("◆   subagent 1 asks:"), "{text}");
+        assert!(text.contains("line 29"), "{text}");
+        assert!(text.contains("◆ Subagent 1 waits for approval"), "{text}");
+        assert!(
+            text.contains("[n] reject  · Esc to be asked later"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn a_question_shows_in_the_history_and_the_input_takes_the_answer() {
         let mut app = app("", "");
         app.turn = Some(busy_turn());
         let history = app.on_event(axon_protocol::Event::QuestionAsked {
             id: 1,
             question: "Which colour?".into(),
+            subagent: None,
         });
 
         let screen = render(&app, &history, 70, 12);

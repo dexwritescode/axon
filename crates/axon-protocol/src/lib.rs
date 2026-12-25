@@ -86,19 +86,32 @@ pub enum Event {
     /// `Command::Approval` with the same `id`, or for `Command::Cancel`.
     /// `always` holds the rules an approval with `always` adds, which let
     /// calls like it run without asking; empty when none can be made.
+    ///
+    /// `subagent` is the background subagent asking. Its requests are sent
+    /// only between turns, one at a time. A prompt sent instead of an answer
+    /// withdraws the request: it's sent again after that turn, so a frontend
+    /// drops one that waits when it sends a prompt, and ignores one that
+    /// arrives during a turn.
     ApprovalRequested {
         id: u64,
         change: Change,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         always: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent: Option<u64>,
     },
     /// The rule `rule` lets calls run without asking for the rest of the
     /// session, a resumed one too: the user approved a call with `always`.
     RuleAdded { rule: String },
     /// The tool call `id` asks the user `question` (the `ask_user` tool); it
     /// waits for a `Command::Answer` with the same `id`, or for
-    /// `Command::Cancel`.
-    QuestionAsked { id: u64, question: String },
+    /// `Command::Cancel`. `subagent` is as for `ApprovalRequested`.
+    QuestionAsked {
+        id: u64,
+        question: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent: Option<u64>,
+    },
     /// The tool call `id` has finished.
     ToolCallFinished { id: u64, result: ToolResult },
     /// The model's plan for the work, as it last set it with the
@@ -499,6 +512,7 @@ mod tests {
                     background: false,
                 },
                 always: vec![],
+                subagent: None,
             },
             json!({"type": "approval_requested", "id": 1, "change": {"type": "run_command", "command": "hi"}}),
         );
@@ -510,8 +524,9 @@ mod tests {
                     background: false,
                 },
                 always: vec!["run_command(hi *)".into()],
+                subagent: Some(2),
             },
-            json!({"type": "approval_requested", "id": 1, "change": {"type": "run_command", "command": "hi"}, "always": ["run_command(hi *)"]}),
+            json!({"type": "approval_requested", "id": 1, "change": {"type": "run_command", "command": "hi"}, "always": ["run_command(hi *)"], "subagent": 2}),
         );
         same(
             Event::RuleAdded {
@@ -523,8 +538,17 @@ mod tests {
             Event::QuestionAsked {
                 id: 1,
                 question: text(),
+                subagent: None,
             },
             json!({"type": "question_asked", "id": 1, "question": "hi"}),
+        );
+        same(
+            Event::QuestionAsked {
+                id: 1,
+                question: text(),
+                subagent: Some(2),
+            },
+            json!({"type": "question_asked", "id": 1, "question": "hi", "subagent": 2}),
         );
         same(
             Event::ToolCallFinished {
