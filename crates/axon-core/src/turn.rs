@@ -30,6 +30,7 @@ use crate::model::{Delta, ModelClient, RequestPause, ServerError, ToolCall, Tool
 use crate::permissions::{Decision, Permissions, Rule, always, runs_unasked};
 use crate::subagents::{self, Ended, SUBAGENT_PROMPT, Shown, Subagents};
 use crate::tools::{self, Action, Printed, Seen};
+use crate::worktree::Worktree;
 
 const CANCELLED: &str = "cancelled by user";
 pub(crate) const REJECTED: &str = "the user rejected this tool call";
@@ -87,6 +88,8 @@ pub(crate) struct Agent {
     /// Its name among the profile's agents; None for the session's own and
     /// for copies of it.
     pub(crate) name: Option<String>,
+    /// The git worktree it works in, for a named agent that has one.
+    pub(crate) worktree: Option<Arc<Worktree>>,
     /// The agents `run_subagent` can start by name.
     pub(crate) agents: Arc<Agents>,
     pub(crate) client: ModelClient,
@@ -613,42 +616,47 @@ impl Agent {
                     task,
                     background,
                     agent: name,
+                    worktree,
                 }) => {
                     let agent = match &name {
+                        None if worktree.is_some() => {
+                            Err("worktree goes with agent; leave it out or name one".into())
+                        }
                         None => Ok(self.for_subagent()),
-                        Some(name) => self.agents.start(name, self),
+                        Some(name) => self.agents.start(name, worktree, self).await,
                     };
                     match agent {
                         Err(error) => Outcome::failed(error),
                         Ok(agent) if background => {
+                            let worktree = agent.worktree.clone();
                             let number = self.subagents.start(agent, task.clone(), id);
                             let started = Event::SubagentStarted {
                                 id: number,
                                 call: id,
                                 task,
                                 agent: name,
+                                worktree: worktree.as_ref().map(|tree| tree.name.clone()),
                             };
                             events.send(started).await?;
+                            let place = worktree.map(|tree| tree.place()).unwrap_or_default();
                             Outcome::output(format!(
-                                "Started background subagent {number}. You'll be told its \
+                                "Started background subagent {number}{place}. You'll be told its \
                                  report before the user's next message after it ends."
                             ))
                         }
                         Ok(agent) => {
                             let shown = Shown::Turn { call: id, events };
-                            match subagents::run(
-                                &agent,
-                                &task,
-                                asking.cancel,
-                                asking.answers,
-                                shown,
-                            )
-                            .await
-                            {
-                                _ if asking.cancel.is_cancelled() => Outcome::cancelled(),
-                                Ended::Report(report) => Outcome::output(report),
+                            let (cancel, answers) = (asking.cancel, &mut *asking.answers);
+                            let ended = subagents::run(&agent, &task, cancel, answers, shown).await;
+                            let work = match subagents::work(&agent).await {
+                                Some(work) => format!("\n\n{work}"),
+                                None => String::new(),
+                            };
+                            match ended {
+                                _ if cancel.is_cancelled() => Outcome::cancelled(),
+                                Ended::Report(report) => Outcome::output(report + &work),
                                 Ended::Failed(error) => {
-                                    Outcome::failed(format!("the subagent {error}"))
+                                    Outcome::failed(format!("the subagent {error}{work}"))
                                 }
                                 Ended::Rejected => Outcome::rejected(),
                             }
@@ -690,6 +698,7 @@ impl Agent {
     pub(crate) fn for_subagent(&self) -> Agent {
         Agent {
             name: None,
+            worktree: None,
             agents: Arc::default(),
             client: self.client.clone(),
             cwd: self.cwd.clone(),

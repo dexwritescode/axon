@@ -119,6 +119,8 @@ pub(crate) struct Running {
 /// How a background subagent ended, and after how long.
 struct End {
     how: How,
+    /// Where its work is, for one with a worktree.
+    work: Option<String>,
     took: std::time::Duration,
 }
 
@@ -316,10 +318,16 @@ pub(crate) fn past_notice(event: &Event) -> Option<String> {
                 cut(result)
             ))
         }
-        Event::SubagentLost { id, task } => Some(format!(
-            "[Background subagent {id} (\"{}\") {LOST}]",
-            short(task)
-        )),
+        Event::SubagentLost { id, task, worktree } => {
+            let work = match worktree {
+                Some(name) => format!(" What it did is in the worktree {name}."),
+                None => String::new(),
+            };
+            Some(format!(
+                "[Background subagent {id} (\"{}\") {LOST}{work}]",
+                short(task)
+            ))
+        }
         _ => None,
     }
 }
@@ -369,7 +377,8 @@ impl Subagents {
                 return; // the session ended; nobody to tell
             }
             let stopped = running.stop.is_cancelled();
-            let (how, result, failed) = match ended {
+            let work = work(&agent).await;
+            let (how, mut result, failed) = match ended {
                 _ if stopped => (How::Stopped, "stopped".to_string(), true),
                 Ended::Report(report) => (How::Report(report.clone()), report, false),
                 Ended::Failed(error) => (How::Failed(error.clone()), error, true),
@@ -384,7 +393,10 @@ impl Subagents {
                 }
             };
             let took = running.started.elapsed();
-            *running.ended.lock().expect("ended lock") = Some(End { how, took });
+            if let Some(work) = &work {
+                result = format!("{result}\n\n{work}");
+            }
+            *running.ended.lock().expect("ended lock") = Some(End { how, work, took });
             let _ = news.send(News::Finished(Finished {
                 id,
                 call,
@@ -416,7 +428,7 @@ impl Subagents {
                 "{name} running for {}.\n{progress}",
                 duration(running.started.elapsed())
             ),
-            Some(End { how, took }) => ended(&name, how, *took, &progress),
+            Some(end) => ended(&name, end, &progress),
         })
     }
 
@@ -429,16 +441,17 @@ impl Subagents {
         let name = format!("Background subagent {id} (\"{}\")", short(&running.task));
         let progress = running.progress.lock().expect("progress lock").lines();
         let ended = running.ended.lock().expect("ended lock");
-        let End { how, took } = ended.as_ref().ok_or("the session is ending")?;
-        Ok(match how {
+        let end = ended.as_ref().ok_or("the session is ending")?;
+        Ok(match end.how {
             How::Stopped if !before => format!(
-                "Stopped background subagent {id} (\"{}\") after {}.\n{progress}",
+                "Stopped background subagent {id} (\"{}\") after {}.\n{progress}{}",
                 short(&running.task),
-                duration(*took)
+                duration(end.took),
+                end.work()
             ),
-            how => format!(
+            _ => format!(
                 "{} It had ended before it could be stopped.",
-                self::ended(&name, how, *took, &progress)
+                self::ended(&name, end, &progress)
             ),
         })
     }
@@ -592,15 +605,36 @@ pub(crate) fn run<'a>(
     })
 }
 
-/// How a background subagent named `name` ended, after `took`, with its
-/// progress for one that was stopped.
-fn ended(name: &str, how: &How, took: std::time::Duration, progress: &str) -> String {
-    let took = duration(took);
-    match how {
-        How::Report(report) => format!("{name} finished after {took}. Its report:\n{report}"),
-        How::Failed(why) => format!("{name} failed after {took}: {why}"),
-        How::Stopped => format!("{name} was stopped after {took}.\n{progress}"),
+impl End {
+    /// Where its work is, on a line of its own; empty without a worktree.
+    fn work(&self) -> String {
+        match &self.work {
+            Some(work) => format!("\n{work}"),
+            None => String::new(),
+        }
     }
+}
+
+/// How a background subagent named `name` ended, with its progress for one
+/// that was stopped.
+fn ended(name: &str, end: &End, progress: &str) -> String {
+    let (took, work) = (duration(end.took), end.work());
+    match &end.how {
+        How::Report(report) => {
+            format!("{name} finished after {took}. Its report:\n{report}{work}")
+        }
+        How::Failed(why) => format!("{name} failed after {took}: {why}{work}"),
+        How::Stopped => format!("{name} was stopped after {took}.\n{progress}{work}"),
+    }
+}
+
+/// `agent`'s job ended: where its work is, for one with a worktree. One
+/// without changes is removed.
+pub(crate) async fn work(agent: &Agent) -> Option<String> {
+    let worktree = Arc::clone(agent.worktree.as_ref()?);
+    tokio::task::spawn_blocking(move || worktree.finish())
+        .await
+        .ok()
 }
 
 /// Whether the turn in `history` ended on a call the user rejected without
@@ -660,6 +694,7 @@ mod tests {
         agent, client_error, delta, end, prompt, prompt_answering, prompt_replying, reply, respond,
         sent_messages, spawn_saving, spawn_started, tool_calls,
     };
+    use crate::worktree::tests::repo as worktree_repo;
     use axon_protocol::{Change, Command, Past, PermissionMode, Resume, SessionHandle, ToolResult};
     use serde_json::{Value, json};
     use std::sync::Arc;
@@ -758,6 +793,7 @@ mod tests {
                     call: 1,
                     task: TASK.into(),
                     agent: None,
+                    worktree: None,
                 },
                 Event::ToolCallFinished {
                     id: 1,
@@ -1156,6 +1192,7 @@ mod tests {
                 deny: vec!["run_command(git push*)".parse().unwrap()],
                 mode,
             },
+            worktree: false,
         };
         Agent {
             system: "You are BUDDY.".into(),
@@ -1199,6 +1236,7 @@ mod tests {
             call: 1,
             task: TASK.into(),
             agent: Some("coder".into()),
+            worktree: None,
         }));
         assert_eq!(next_event(&mut handle).await, asks_to_run(3, "touch made"));
         handle
@@ -1303,6 +1341,159 @@ mod tests {
         let events = prompt_answering(&mut handle, "you", Some(false)).await;
         let asks = |event: &Event| matches!(event, Event::ApprovalRequested { .. });
         assert!(events.iter().any(asks), "{events:?}");
+    }
+
+    /// The session's agent, able to start `coder`, in auto mode, which works
+    /// in worktrees of `project`.
+    fn with_worktrees(server: &MockServer, dir: &TempDir, project: &TempDir) -> Agent {
+        let coder = NamedAgent {
+            name: "coder".into(),
+            description: "Changes code".into(),
+            cwd: Some(project.path().into()),
+            system_prompt: None,
+            tools: None,
+            permissions: Permissions {
+                mode: PermissionMode::Auto,
+                ..Permissions::default()
+            },
+            worktree: true,
+        };
+        Agent {
+            agents: Arc::new(Agents::new(vec![coder], None)),
+            ..agent(server, dir.path())
+        }
+    }
+
+    fn write_file(path: &str) -> ResponseTemplate {
+        let args = json!({ "path": path, "content": "x" }).to_string();
+        tool_calls(&[("t1", "write_file", &args)])
+    }
+
+    #[tokio::test]
+    async fn a_worktree_agents_work_stays_on_its_branch_and_a_later_job_goes_on_in_it() {
+        let server = MockServer::start().await;
+        let (dir, project) = (TempDir::new().unwrap(), worktree_repo());
+        // Not committed, as a user may keep it, and still heard.
+        std::fs::write(project.path().join("AGENTS.md"), "Be careful.\n").unwrap();
+        let mut handle = spawn_started(with_worktrees(&server, &dir, &project)).await;
+        respond(&server, start_agent("coder")).await;
+        respond(&server, reply(&["On it."])).await;
+        respond_to_subagent(&server, write_file("new.txt")).await;
+        respond_to_subagent(&server, reply(&["Wrote it."])).await;
+
+        let events = prompt(&mut handle, "go").await;
+
+        let started = |event: &Event| matches!(event, Event::SubagentStarted { worktree: Some(name), .. } if name == "coder-1");
+        assert!(events.iter().any(started), "{events:?}");
+        let (result, failed) = finished(&mut handle).await;
+        assert!(!failed);
+        assert!(
+            result.starts_with("Wrote it.\n\n[Its work is on the branch coder-1, from ")
+                && result.contains("1 file not committed"),
+            "{result}"
+        );
+        let tree = project.path().join(".axon/worktrees/coder-1");
+        assert!(tree.join("new.txt").exists() && !project.path().join("new.txt").exists());
+        let bodies = server.received_requests().await.unwrap();
+        let system = bodies
+            .iter()
+            .map(|request| request.body_json::<Value>().unwrap()["messages"][0]["content"].clone())
+            .map(|system| system.as_str().unwrap().to_string())
+            .find(|system| system.contains(SUBAGENT_PROMPT))
+            .unwrap();
+        assert!(system.contains("Be careful.") && system.contains("on the branch coder-1"));
+
+        // Waiting this time, in the same worktree.
+        let args = json!({ "task": TASK, "agent": "coder", "worktree": "coder-1" }).to_string();
+        respond(&server, tool_calls(&[("c1", "run_subagent", &args)])).await;
+        respond(&server, reply(&["Ok."])).await;
+        respond_to_subagent(&server, write_file("more.txt")).await;
+        respond_to_subagent(&server, reply(&["Wrote more."])).await;
+        let events = prompt(&mut handle, "also").await;
+        let more = |event: &Event| {
+            matches!(event, Event::ToolCallFinished { result: ToolResult::Output(text), .. }
+                if text.starts_with("Wrote more.\n\n[") && text.contains("2 files not committed"))
+        };
+        assert!(events.iter().any(more), "{events:?}");
+        assert!(tree.join("more.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stopping_or_losing_a_worktree_agent_says_where_its_work_is() {
+        let server = MockServer::start().await;
+        let (root, dir, project) = (
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+            worktree_repo(),
+        );
+        let store = Store::new(root.path(), dir.path(), "test-model");
+        let agent = with_worktrees(&server, &dir, &project);
+        let mut handle = spawn_saving(agent, store, Saved::default(), ()).await;
+        let both = [
+            ("t1", "write_file", r#"{"path":"new.txt","content":"x"}"#),
+            ("t2", "run_command", r#"{"command":"sleep 30"}"#),
+        ];
+        respond(&server, start_agent("coder")).await;
+        respond(&server, reply(&["On it."])).await;
+        respond_to_subagent(&server, tool_calls(&both)).await;
+        prompt(&mut handle, "go").await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        call_then_ok(&server, "stop_subagent", r#"{"id":1}"#).await;
+        prompt(&mut handle, "stop it").await;
+        let sent = sent_messages(&server).await;
+        let told = sent.last().unwrap().as_array().unwrap().last().unwrap()["content"].clone();
+        assert!(
+            told.as_str()
+                .unwrap()
+                .contains("[Its work is on the branch coder-1"),
+            "{told}"
+        );
+        finished(&mut handle).await;
+
+        respond(&server, start_agent("coder")).await;
+        respond(&server, reply(&["On it."])).await;
+        respond_to_subagent(&server, tool_calls(&both)).await;
+        prompt(&mut handle, "again").await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let (_, items) = restart(&server, (&root, &dir), handle).await;
+        let lost = Event::SubagentLost {
+            id: 2,
+            task: TASK.into(),
+            worktree: Some("coder-2".into()),
+        };
+        assert_eq!(items.last(), Some(&Past::Event(lost)));
+        assert!(
+            project
+                .path()
+                .join(".axon/worktrees/coder-2/new.txt")
+                .exists()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_worktree_that_cant_be_used_fails_the_call() {
+        let server = MockServer::start().await;
+        let (dir, project) = (TempDir::new().unwrap(), worktree_repo());
+        let mut handle = spawn_started(with_worktrees(&server, &dir, &project)).await;
+        for (args, error) in [
+            (
+                json!({ "task": TASK, "agent": "coder", "worktree": "coder-9" }),
+                "error: could not set up the worktree: no worktree coder-9; there are none",
+            ),
+            (
+                json!({ "task": TASK, "worktree": "coder-1" }),
+                "error: worktree goes with agent; leave it out or name one",
+            ),
+        ] {
+            let args = args.to_string();
+            respond(&server, tool_calls(&[("c1", "run_subagent", &args)])).await;
+            respond(&server, reply(&["Ok."])).await;
+            prompt(&mut handle, "go").await;
+            let sent = sent_messages(&server).await;
+            let last = sent.last().unwrap().as_array().unwrap().last().unwrap();
+            assert_eq!(last["content"], error);
+        }
     }
 
     #[tokio::test]
@@ -1440,6 +1631,7 @@ mod tests {
             Past::Event(Event::SubagentLost {
                 id: 1,
                 task: TASK.into(),
+                worktree: None,
             }),
         ];
         assert_eq!(items[items.len() - 2..], lost);
@@ -1476,6 +1668,7 @@ mod tests {
             call: 1,
             task: TASK.into(),
             agent: None,
+            worktree: None,
         }));
         finished(&mut handle).await;
 

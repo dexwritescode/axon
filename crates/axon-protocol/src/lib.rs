@@ -164,13 +164,16 @@ pub enum Event {
     },
     /// Tool call `call` started background subagent `id`; numbers go on from
     /// one run of a session to the next. `agent` is the named agent it is,
-    /// None for a copy of the session's.
+    /// None for a copy of the session's; `worktree` the name of the git
+    /// worktree it works in, if any.
     SubagentStarted {
         id: u64,
         call: u64,
         task: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree: Option<String>,
     },
     /// The subagent of tool call `call` calls tool `name` with `args`, the
     /// JSON text it sent: what it does now. `id` is its number when it runs
@@ -187,8 +190,14 @@ pub enum Event {
     /// stopped it. Found out when the session is resumed, and part of its
     /// `History`; the model hears of it with the next prompt.
     CommandLost { id: u64, command: String },
-    /// The same for background subagent `id`.
-    SubagentLost { id: u64, task: String },
+    /// The same for background subagent `id`; what it did is still in its
+    /// `worktree`, if it had one.
+    SubagentLost {
+        id: u64,
+        task: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree: Option<String>,
+    },
     /// What a resumed session showed before, in order; sent after
     /// `ContextLimit` and `ContextUsed`, only when there is something.
     #[serde(skip)]
@@ -671,6 +680,7 @@ mod tests {
                 call: 4,
                 task: "check".into(),
                 agent: None,
+                worktree: None,
             },
             json!({"type": "subagent_started", "id": 1, "call": 4, "task": "check"}),
         );
@@ -680,8 +690,9 @@ mod tests {
                 call: 4,
                 task: "check".into(),
                 agent: Some("coder".into()),
+                worktree: Some("coder-1".into()),
             },
-            json!({"type": "subagent_started", "id": 1, "call": 4, "task": "check", "agent": "coder"}),
+            json!({"type": "subagent_started", "id": 1, "call": 4, "task": "check", "agent": "coder", "worktree": "coder-1"}),
         );
         same(
             Event::SubagentStep {
@@ -703,6 +714,7 @@ mod tests {
             Event::SubagentLost {
                 id: 1,
                 task: "check".into(),
+                worktree: None,
             },
             json!({"type": "subagent_lost", "id": 1, "task": "check"}),
         );

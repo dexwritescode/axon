@@ -235,11 +235,24 @@ pub(crate) fn enabled(names: Option<&[String]>) -> Vec<ChatCompletionTools> {
     tools
 }
 
+/// The string argument `key`, trimmed; None when it's missing or blank.
+fn optional_name(args: &Value, key: &str) -> Result<Option<String>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(name)) => {
+            Ok(Some(name.trim().to_string()).filter(|name| !name.is_empty()))
+        }
+        Some(_) => Err(format!("{key} must be a string")),
+    }
+}
+
 /// `tools` with `agents` (names and descriptions) as `run_subagent`'s
-/// choices; without any, it has no `agent` argument.
+/// choices; without any, it has no `agent` argument. With `worktrees`, some
+/// of them work in worktrees, and it can go on in one.
 pub(crate) fn with_agents(
     mut tools: Vec<ChatCompletionTools>,
     agents: &[(&str, String)],
+    worktrees: bool,
 ) -> Vec<ChatCompletionTools> {
     if agents.is_empty() {
         return tools;
@@ -262,6 +275,14 @@ pub(crate) fn with_agents(
         {
             parameters["properties"]["agent"] =
                 json!({"type": "string", "enum": names, "description": description});
+            if worktrees {
+                parameters["properties"]["worktree"] = json!({
+                    "type": "string",
+                    "description": "To go on with the work of an earlier job: the name of the \
+                     worktree its report gave, like coder-1. The agent sees that work but not the \
+                     earlier task. Leave it out to start fresh"
+                });
+            }
         }
     }
     tools
@@ -365,11 +386,13 @@ pub(crate) enum Action {
     /// `update_plan`: the model's whole plan, replacing the last one.
     Plan(Vec<axon_protocol::Step>),
     /// `run_subagent`: run `task` with a subagent, the named `agent` if
-    /// given, waiting for its report unless in the `background`.
+    /// given (in `worktree`, left by an earlier job), waiting for its report
+    /// unless in the `background`.
     Subagent {
         task: String,
         background: bool,
         agent: Option<String>,
+        worktree: Option<String>,
     },
     /// `subagent_status`: how background subagent `id` is doing.
     SubagentStatus { id: u64 },
@@ -398,13 +421,8 @@ pub(crate) fn run(cwd: &Path, name: &str, args: &str) -> Result<Action, String> 
             task => Ok(Action::Subagent {
                 task: task.into(),
                 background: optional_bool(&args, "background")?.unwrap_or(false),
-                agent: match args.get("agent") {
-                    None | Some(Value::Null) => None,
-                    Some(Value::String(name)) => {
-                        Some(name.trim().to_string()).filter(|name| !name.is_empty())
-                    }
-                    Some(_) => return Err("agent must be a string".into()),
-                },
+                agent: optional_name(&args, "agent")?,
+                worktree: optional_name(&args, "worktree")?,
             }),
         },
         "update_plan" => plan::parse(&args).map(Action::Plan),
@@ -590,13 +608,14 @@ mod tests {
             serde_json::to_value(tool).unwrap()["function"]["parameters"]["properties"]["agent"]
                 .clone()
         };
-        assert_eq!(agent(with_agents(schemas(), &[])), Value::Null);
+        assert_eq!(agent(with_agents(schemas(), &[], false)), Value::Null);
         let two = agent(with_agents(
             schemas(),
             &[
                 ("coder", "Changes code".into()),
                 ("reader", "Finds things".into()),
             ],
+            true,
         ));
         assert_eq!(two["enum"], json!(["coder", "reader"]));
         let description = two["description"].as_str().unwrap();
@@ -660,6 +679,7 @@ mod tests {
                 task: "check it".into(),
                 background: false,
                 agent: None,
+                worktree: None,
             })
         );
         assert_eq!(
@@ -668,6 +688,7 @@ mod tests {
                 task: "check it".into(),
                 background: true,
                 agent: None,
+                worktree: None,
             })
         );
         assert_eq!(
@@ -676,6 +697,7 @@ mod tests {
                 task: "check it".into(),
                 background: false,
                 agent: Some("coder".into()),
+                worktree: None,
             })
         );
         assert_eq!(

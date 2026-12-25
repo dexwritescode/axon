@@ -10,6 +10,7 @@ use crate::prompt;
 use crate::subagents::{SUBAGENT_PROMPT, Subagents};
 use crate::tools;
 use crate::turn::Agent;
+use crate::worktree::{InUse, Worktree};
 
 /// An agent `run_subagent` starts by `name`: its own folder, prompt, tools
 /// and permissions, with the session's model.
@@ -25,6 +26,9 @@ pub struct NamedAgent {
     /// The built-in tools it gets, by name; None gives all.
     pub tools: Option<Vec<String>>,
     pub permissions: Permissions,
+    /// Each job gets a git worktree of `cwd`'s project, on a branch of its
+    /// own, instead of working in `cwd`.
+    pub worktree: bool,
 }
 
 /// The named agents of a session.
@@ -33,6 +37,8 @@ pub(crate) struct Agents {
     agents: Vec<Named>,
     /// The user's instructions file, for each one's prompt.
     user_instructions: Option<PathBuf>,
+    /// The worktrees jobs work in now.
+    in_use: InUse,
 }
 
 #[derive(Debug)]
@@ -55,7 +61,13 @@ impl Agents {
         Self {
             agents,
             user_instructions,
+            in_use: InUse::default(),
         }
+    }
+
+    /// Whether any of them works in worktrees.
+    pub(crate) fn worktrees(&self) -> bool {
+        self.agents.iter().any(|named| named.config.worktree)
     }
 
     /// Each one's name, and for the model its description and folder.
@@ -64,6 +76,10 @@ impl Agents {
         named
             .map(|config| {
                 let folder = match &config.cwd {
+                    Some(cwd) if config.worktree => format!(
+                        " (works on {}, each job on a branch and in a worktree of its own)",
+                        cwd.display()
+                    ),
                     Some(cwd) => format!(" (works in {})", cwd.display()),
                     None => String::new(),
                 };
@@ -80,9 +96,16 @@ impl Agents {
         }
     }
 
-    /// The agent `name` as a subagent of `session`; an error for the model
-    /// when there is none or its folder or instructions can't be read.
-    pub(crate) fn start(&self, name: &str, session: &Agent) -> Result<Agent, String> {
+    /// The agent `name` as a subagent of `session`, in a new worktree if it
+    /// works in them, or in `worktree`, which an earlier job left. An error
+    /// for the model when there is no such agent, or its folder,
+    /// instructions or worktree can't be used.
+    pub(crate) async fn start(
+        &self,
+        name: &str,
+        worktree: Option<String>,
+        session: &Agent,
+    ) -> Result<Agent, String> {
         let Some(Named { config, added }) =
             self.agents.iter().find(|named| named.config.name == name)
         else {
@@ -98,8 +121,37 @@ impl Agents {
                 .map_err(|e| format!("agent {name}: {}: {e}", cwd.display()))?,
             None => session.cwd.clone(),
         };
-        let system = self.system(config, &cwd)?;
+        if worktree.is_some() && !config.worktree {
+            return Err(format!(
+                "agent {name} doesn't work in worktrees; leave worktree out"
+            ));
+        }
+        // From the project's own folder: they may not be committed.
+        let project = cwd.clone();
+        let worktree = if config.worktree {
+            let (name, in_use) = (name.to_string(), Arc::clone(&self.in_use));
+            let made = tokio::task::spawn_blocking(move || match worktree {
+                Some(left) => Worktree::open(&cwd, &left, &in_use),
+                None => Worktree::create(&cwd, &name, &in_use),
+            });
+            let made = made.await.map_err(|e| e.to_string())?;
+            Some(made.map_err(|e| format!("could not set up the worktree: {e}"))?)
+        } else {
+            None
+        };
+        let cwd = match &worktree {
+            Some(worktree) => worktree
+                .cwd
+                .canonicalize()
+                .map_err(|e| format!("{}: {e}", worktree.cwd.display()))?,
+            None => project.clone(),
+        };
+        let mut system = self.system(config, &cwd, &project)?;
+        if let Some(worktree) = &worktree {
+            system = format!("{system}\n\n{}", worktree.prompt());
+        }
         Ok(Agent {
+            worktree: worktree.map(Arc::new),
             name: Some(name.to_string()),
             agents: Arc::default(),
             client: session.client.clone(),
@@ -126,11 +178,11 @@ impl Agents {
         })
     }
 
-    fn system(&self, config: &NamedAgent, cwd: &Path) -> Result<String, String> {
+    fn system(&self, config: &NamedAgent, cwd: &Path, project: &Path) -> Result<String, String> {
         let system = match &config.system_prompt {
             Some(prompt) => prompt.clone(),
             None => prompt::system(cwd),
         };
-        prompt::with_instructions(system, self.user_instructions.as_deref(), cwd)
+        prompt::with_instructions(system, self.user_instructions.as_deref(), project)
     }
 }

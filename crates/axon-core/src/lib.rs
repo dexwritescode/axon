@@ -23,6 +23,7 @@ mod subagents;
 mod test_support;
 mod tools;
 mod turn;
+mod worktree;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -170,7 +171,7 @@ impl SessionFactory for CoreFactory {
             self.agent.user_instructions.clone(),
         );
         let tools = tools::enabled(self.agent.tools.as_deref());
-        let tools = tools::with_agents(tools, &agents.listed());
+        let tools = tools::with_agents(tools, &agents.listed(), agents.worktrees());
         let taken = tools
             .iter()
             .map(|tool| tools::name(tool).to_string())
@@ -179,6 +180,7 @@ impl SessionFactory for CoreFactory {
         Ok(session::spawn(
             Agent {
                 name: None,
+                worktree: None,
                 agents: Arc::new(agents),
                 client: ModelClient::new(&self.config),
                 system,

@@ -22,6 +22,8 @@ and `stop_subagent` with it ([below](#status-and-stop)).
 - `agent`: one of the [profile's agents](profiles.md#agents), with its own folder, prompt, tools and
   permissions. Left out, the subagent is a copy of the session's agent, as described below. Offered
   only when the profile has agents.
+- `worktree`: for an agent that works in [worktrees](profiles.md#worktrees), the name of one an
+  earlier job left, to go on with that work. The agent starts with a fresh context.
 - `background` (default `false`): run it while the conversation goes on, instead of waiting.
 
 The subagent is the same either way. What differs is the conversation's side:

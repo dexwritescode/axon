@@ -30,8 +30,10 @@ impl Restart {
                     commands.insert(*id, command);
                     found.last_command = found.last_command.max(*id);
                 }
-                Event::SubagentStarted { id, task, .. } => {
-                    subagents.insert(*id, task);
+                Event::SubagentStarted {
+                    id, task, worktree, ..
+                } => {
+                    subagents.insert(*id, (task, worktree));
                     found.last_subagent = found.last_subagent.max(*id);
                 }
                 Event::CommandFinished { id, .. } | Event::CommandLost { id, .. } => {
@@ -47,9 +49,9 @@ impl Restart {
             let command = command.clone();
             Event::CommandLost { id, command }
         });
-        let subagents = subagents.into_iter().map(|(id, task)| {
-            let task = task.clone();
-            Event::SubagentLost { id, task }
+        let subagents = subagents.into_iter().map(|(id, (task, worktree))| {
+            let (task, worktree) = (task.clone(), worktree.clone());
+            Event::SubagentLost { id, task, worktree }
         });
         found.lost = commands.chain(subagents).collect();
         found
@@ -142,6 +144,7 @@ mod tests {
             call: id,
             task: "check".into(),
             agent: None,
+            worktree: None,
         })
     }
 
@@ -184,7 +187,8 @@ mod tests {
                 },
                 Event::SubagentLost {
                     id: 3,
-                    task: "check".into()
+                    task: "check".into(),
+                    worktree: None,
                 },
             ]
         );
@@ -218,6 +222,7 @@ mod tests {
         past.push(Past::Event(Event::SubagentLost {
             id: 2,
             task: "flash".into(),
+            worktree: None,
         }));
         past.push(Past::Event(Event::CommandLost {
             id: 2,
