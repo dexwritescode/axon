@@ -2,21 +2,27 @@
 //! context. The calling turn waits for its report, or, in the background,
 //! the conversation goes on and the report reaches the session when it ends.
 
+use std::collections::BTreeMap;
 use std::pin::Pin;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use async_openai::types::chat::ChatCompletionRequestMessage;
-use axon_protocol::{Event, StopReason};
+use axon_protocol::{Event, Step, StepStatus, StopReason, ToolResult};
+use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::background::duration;
 use crate::message::Message;
 use crate::session::EVENT_BUFFER;
 use crate::turn::{Agent, Answer, REJECTED};
 
 /// The characters of a subagent's instruction a notice repeats.
 const TASK_CHARS: usize = 80;
+/// The characters of a tool call's argument the latest step shows.
+const ARG_CHARS: usize = 60;
 /// The bytes of a report kept, from its start and from its end.
 const RESULT_HEAD: usize = 8 * 1024;
 const RESULT_TAIL: usize = 4 * 1024;
@@ -30,6 +36,7 @@ pub(crate) const SUBAGENT_PROMPT: &str = "You are a subagent: another agent hand
 /// A session's subagents running in the background. Dropping it stops them.
 pub(crate) struct Subagents {
     last: AtomicU64,
+    started: Mutex<BTreeMap<u64, Arc<Running>>>,
     finished: mpsc::UnboundedSender<Finished>,
     receiver: Mutex<Option<mpsc::UnboundedReceiver<Finished>>>,
     /// Fires when the session ends.
@@ -41,6 +48,7 @@ impl Default for Subagents {
         let (finished, receiver) = mpsc::unbounded_channel();
         Self {
             last: AtomicU64::new(0),
+            started: Mutex::default(),
             finished,
             receiver: Mutex::new(Some(receiver)),
             stop: CancellationToken::new(),
@@ -54,6 +62,138 @@ impl Drop for Subagents {
     }
 }
 
+/// A background subagent the session started, running or ended.
+struct Running {
+    task: String,
+    started: Instant,
+    /// What it's doing, from its own events.
+    progress: Mutex<Progress>,
+    /// Stops it (`stop_subagent`); cancelled with the session's too.
+    stop: CancellationToken,
+    /// Cancelled once it ended and `ended` is set, or the session ended.
+    done: CancellationToken,
+    ended: Mutex<Option<End>>,
+}
+
+/// How a background subagent ended, and after how long.
+struct End {
+    how: How,
+    took: std::time::Duration,
+}
+
+enum How {
+    Report(String),
+    Failed(String),
+    Stopped,
+}
+
+/// A subagent's plan and latest step, as its events tell them.
+#[derive(Default)]
+pub(crate) struct Progress {
+    plan: Vec<Step>,
+    latest: Option<Latest>,
+}
+
+enum Latest {
+    /// A tool call: what it is, when it started, and how it ended.
+    Tool {
+        what: String,
+        since: Instant,
+        ended: Option<&'static str>,
+    },
+    /// Writing its reply.
+    Writing,
+}
+
+impl Progress {
+    /// Note `event` of the subagent's.
+    fn saw(&mut self, event: &Event) {
+        match event {
+            Event::Plan { steps } => self.plan = steps.clone(),
+            Event::ToolCallStarted { name, args, .. } => {
+                self.latest = Some(Latest::Tool {
+                    what: call(name, args),
+                    since: Instant::now(),
+                    ended: None,
+                })
+            }
+            Event::ToolCallFinished { result, .. } => {
+                if let Some(Latest::Tool { ended, .. }) = &mut self.latest {
+                    *ended = Some(match result {
+                        ToolResult::Output(_) => "done",
+                        ToolResult::Command { exit, .. }
+                            if *exit == axon_protocol::Exit::Code(0) =>
+                        {
+                            "done"
+                        }
+                        ToolResult::Command { .. } | ToolResult::Failed(_) => "failed",
+                        ToolResult::Rejected | ToolResult::Denied(_) => "refused",
+                    });
+                }
+            }
+            Event::TextDelta { .. } => self.latest = Some(Latest::Writing),
+            _ => {}
+        }
+    }
+
+    /// The plan and the latest step, a line each (the plan a line per step).
+    fn lines(&self) -> String {
+        let mut text = String::new();
+        if !self.plan.is_empty() {
+            text.push_str("Plan:");
+            for step in &self.plan {
+                let mark = match step.status {
+                    StepStatus::Completed => "[x]",
+                    StepStatus::InProgress => "[~]",
+                    StepStatus::Pending => "[ ]",
+                };
+                text.push_str(&format!("\n{mark} {}", step.step));
+            }
+            text.push('\n');
+        }
+        text.push_str(&match &self.latest {
+            None => "No steps yet.".to_string(),
+            Some(Latest::Writing) => "Latest step: writing its report.".to_string(),
+            Some(Latest::Tool {
+                what,
+                since,
+                ended: None,
+            }) => format!(
+                "Latest step: {what} · running for {}.",
+                duration(since.elapsed())
+            ),
+            Some(Latest::Tool {
+                what,
+                ended: Some(ended),
+                ..
+            }) => format!("Latest step: {what} · {ended}."),
+        });
+        text
+    }
+}
+
+/// A tool call as the latest step shows it: the tool and its first text
+/// argument, cut short, like "run_command `make flash`".
+fn call(name: &str, args: &str) -> String {
+    let first = serde_json::from_str::<Value>(args).ok().and_then(|args| {
+        args.as_object()?
+            .values()
+            .find_map(|value| value.as_str().map(str::to_string))
+    });
+    match first {
+        None => name.to_string(),
+        Some(arg) => {
+            let line = arg.lines().next().unwrap_or_default();
+            let arg = match line.char_indices().nth(ARG_CHARS) {
+                Some((end, _)) => format!("{}…", &line[..end]),
+                None if line.len() < arg.len() => format!("{line}…"),
+                None => line.to_string(),
+            };
+            format!("{name} `{arg}`")
+        }
+    }
+}
+
 /// A background subagent that ended.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Finished {
@@ -62,6 +202,8 @@ pub(crate) struct Finished {
     task: String,
     result: String,
     failed: bool,
+    /// The model stopped it.
+    stopped: bool,
 }
 
 impl Finished {
@@ -73,18 +215,23 @@ impl Finished {
             task: self.task.clone(),
             result: self.result.clone(),
             failed: self.failed,
+            stopped: self.stopped,
         }
     }
 
-    /// What the model is told, before the next prompt.
-    pub(crate) fn notice(&self) -> String {
+    /// What the model is told, before the next prompt; nothing for one it
+    /// stopped, since it knows.
+    pub(crate) fn notice(&self) -> Option<String> {
+        if self.stopped {
+            return None;
+        }
         let ended = if self.failed { "failed" } else { "finished" };
-        format!(
+        Some(format!(
             "[Background subagent {} (\"{}\") {ended}: {}]",
             self.id,
             short(&self.task),
             cut(&self.result)
-        )
+        ))
     }
 }
 
@@ -94,25 +241,98 @@ impl Subagents {
     /// approvals, so a call that would ask is refused.
     pub(crate) fn start(&self, agent: Agent, task: String, call: u64) -> u64 {
         let id = self.last.fetch_add(1, Ordering::Relaxed) + 1;
-        let (stop, finished) = (self.stop.clone(), self.finished.clone());
+        let running = Arc::new(Running {
+            task: task.clone(),
+            started: Instant::now(),
+            progress: Mutex::default(),
+            stop: self.stop.child_token(),
+            done: CancellationToken::new(),
+            ended: Mutex::default(),
+        });
+        self.started
+            .lock()
+            .expect("started lock")
+            .insert(id, Arc::clone(&running));
+        let (session, finished) = (self.stop.clone(), self.finished.clone());
         tokio::spawn(async move {
-            let (result, failed) = match run(&agent, &task, &stop, None, None).await {
-                Ended::Report(report) => (report, false),
-                Ended::Failed(error) => (error, true),
-                Ended::Rejected => unreachable!("nobody is asked"),
-            };
-            if stop.is_cancelled() {
+            let _done = running.done.clone().drop_guard();
+            let ended = run(
+                &agent,
+                &task,
+                &running.stop,
+                None,
+                None,
+                Some(&running.progress),
+            )
+            .await;
+            if session.is_cancelled() {
                 return; // the session ended; nobody to tell
             }
+            let stopped = running.stop.is_cancelled();
+            let (how, result, failed) = match ended {
+                _ if stopped => (How::Stopped, "stopped".to_string(), true),
+                Ended::Report(report) => (How::Report(report.clone()), report, false),
+                Ended::Failed(error) => (How::Failed(error.clone()), error, true),
+                Ended::Rejected => unreachable!("nobody is asked"),
+            };
+            let took = running.started.elapsed();
+            *running.ended.lock().expect("ended lock") = Some(End { how, took });
             let _ = finished.send(Finished {
                 id,
                 call,
                 task,
                 result,
                 failed,
+                stopped,
             });
         });
         id
+    }
+
+    fn get(&self, id: u64) -> Result<Arc<Running>, String> {
+        let started = self.started.lock().expect("started lock");
+        started
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| format!("no background subagent {id}"))
+    }
+
+    /// How background subagent `id` is doing: running (its plan and latest
+    /// step) or how it ended.
+    pub(crate) fn status(&self, id: u64) -> Result<String, String> {
+        let running = self.get(id)?;
+        let name = format!("Background subagent {id} (\"{}\")", short(&running.task));
+        let progress = running.progress.lock().expect("progress lock").lines();
+        Ok(match &*running.ended.lock().expect("ended lock") {
+            None => format!(
+                "{name} running for {}.\n{progress}",
+                duration(running.started.elapsed())
+            ),
+            Some(End { how, took }) => ended(&name, how, *took, &progress),
+        })
+    }
+
+    /// Stop background subagent `id` and wait for it to end; how far it got.
+    pub(crate) async fn stop(&self, id: u64) -> Result<String, String> {
+        let running = self.get(id)?;
+        let before = running.ended.lock().expect("ended lock").is_some();
+        running.stop.cancel();
+        running.done.cancelled().await;
+        let name = format!("Background subagent {id} (\"{}\")", short(&running.task));
+        let progress = running.progress.lock().expect("progress lock").lines();
+        let ended = running.ended.lock().expect("ended lock");
+        let End { how, took } = ended.as_ref().ok_or("the session is ending")?;
+        Ok(match how {
+            How::Stopped if !before => format!(
+                "Stopped background subagent {id} (\"{}\") after {}.\n{progress}",
+                short(&running.task),
+                duration(*took)
+            ),
+            how => format!(
+                "{} It had ended before it could be stopped.",
+                self::ended(&name, how, *took, &progress)
+            ),
+        })
     }
 
     /// Where background subagents that ended arrive; there is one, for the
@@ -136,7 +356,8 @@ pub(crate) enum Ended {
 
 /// Run `task` with `agent` to its end. Its approval requests (and the rules
 /// "always" adds) go to `shown`, answered on `answers`; without `answers`, a
-/// call that would ask is refused. Its other steps aren't shown.
+/// call that would ask is refused. Its other steps aren't shown, but go to
+/// `progress` if given.
 ///
 /// Boxed, with its type spelled out: it runs a turn, which can run it again
 /// from a tool call.
@@ -146,6 +367,7 @@ pub(crate) fn run<'a>(
     cancel: &'a CancellationToken,
     answers: Option<&'a mut mpsc::UnboundedReceiver<Answer>>,
     shown: Option<&'a mpsc::Sender<Event>>,
+    progress: Option<&'a Mutex<Progress>>,
 ) -> Pin<Box<dyn Future<Output = Ended> + Send + 'a>> {
     Box::pin(async move {
         let mut history: Vec<Message> =
@@ -161,6 +383,9 @@ pub(crate) fn run<'a>(
         };
         let show = async {
             while let Some(event) = steps.recv().await {
+                if let Some(progress) = progress {
+                    progress.lock().expect("progress lock").saw(&event);
+                }
                 if let Some(shown) = shown
                     && matches!(
                         event,
@@ -189,6 +414,17 @@ pub(crate) fn run<'a>(
             Err(e) => Ended::Failed(format!("{e:#}")),
         }
     })
+}
+
+/// How a background subagent named `name` ended, after `took`, with its
+/// progress for one that was stopped.
+fn ended(name: &str, how: &How, took: std::time::Duration, progress: &str) -> String {
+    let took = duration(took);
+    match how {
+        How::Report(report) => format!("{name} finished after {took}. Its report:\n{report}"),
+        How::Failed(why) => format!("{name} failed after {took}: {why}"),
+        How::Stopped => format!("{name} was stopped after {took}.\n{progress}"),
+    }
 }
 
 /// Whether the turn in `history` ended on a call the user rejected without
@@ -355,6 +591,7 @@ mod tests {
                 task: TASK.into(),
                 result: "9 of 32 GB free.".into(),
                 failed: false,
+                stopped: false,
             }
         );
         // Its request: the profile's prompt with the task's line, the task,
@@ -727,6 +964,126 @@ mod tests {
         assert!(!tools.contains(&"run_subagent"), "one level deep");
     }
 
+    /// The model calls `tool` with `args`, then says "Ok." once it has the result.
+    async fn call_then_ok(server: &MockServer, tool: &str, args: &str) {
+        respond(server, tool_calls(&[("s1", tool, args)])).await;
+        respond(server, reply(&["Ok."])).await;
+    }
+
+    #[tokio::test]
+    async fn status_shows_a_running_subagents_plan_and_latest_step_then_how_it_ended() {
+        let server = MockServer::start().await;
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "milk\n").unwrap();
+        let mut handle = spawn_started(agent(&server, dir.path())).await;
+        respond(&server, start_in_background()).await;
+        respond(&server, reply(&["On it."])).await;
+        let plan = r#"{"steps":[{"step":"look","status":"completed"},{"step":"report","status":"in_progress"}]}"#;
+        respond_to_subagent(
+            &server,
+            tool_calls(&[
+                ("t1", "update_plan", plan),
+                ("t2", "read_file", r#"{"path":"notes.txt"}"#),
+            ]),
+        )
+        .await;
+        respond_to_subagent(
+            &server,
+            reply(&["Milk."]).set_delay(Duration::from_millis(1500)),
+        )
+        .await;
+        prompt(&mut handle, "go").await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        call_then_ok(&server, "subagent_status", r#"{"id":1}"#).await;
+        prompt(&mut handle, "how's it going?").await;
+        assert_eq!(
+            last_output(&server, 3).await,
+            format!(
+                "Background subagent 1 (\"{TASK}\") running for 0s.\nPlan:\n[x] look\n\
+                 [~] report\nLatest step: read_file `notes.txt` · done."
+            )
+        );
+
+        assert!(matches!(
+            next_event(&mut handle).await,
+            Event::SubagentFinished { stopped: false, .. }
+        ));
+        call_then_ok(&server, "subagent_status", r#"{"id":1}"#).await;
+        prompt(&mut handle, "and now?").await;
+        assert_eq!(
+            last_output(&server, 5).await,
+            format!("Background subagent 1 (\"{TASK}\") finished after 1s. Its report:\nMilk.")
+        );
+
+        call_then_ok(&server, "subagent_status", r#"{"id":9}"#).await;
+        prompt(&mut handle, "and 9?").await;
+        assert_eq!(
+            last_output(&server, 7).await,
+            "error: no background subagent 9"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stopping_a_subagent_ends_it_without_a_notice_and_the_frontend_hears_it() {
+        let server = MockServer::start().await;
+        let dir = TempDir::new().unwrap();
+        let agent = agent(&server, dir.path());
+        *agent.mode.lock().unwrap() = PermissionMode::Auto;
+        let mut handle = spawn_started(agent).await;
+        respond(&server, start_in_background()).await;
+        respond(&server, reply(&["On it."])).await;
+        respond_to_subagent(
+            &server,
+            tool_calls(&[("t1", "run_command", r#"{"command":"sleep 5"}"#)]),
+        )
+        .await;
+        prompt(&mut handle, "go").await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        call_then_ok(&server, "stop_subagent", r#"{"id":1}"#).await;
+        let started = std::time::Instant::now();
+        prompt(&mut handle, "stop it").await;
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "the command was killed"
+        );
+        let stopped = last_output(&server, 3).await;
+        assert!(
+            stopped
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("Stopped background subagent 1 (\"{TASK}\") after 0s.\nLatest step: run_command `sleep 5`")),
+            "{stopped}"
+        );
+        assert_eq!(
+            next_event(&mut handle).await,
+            Event::SubagentFinished {
+                id: 1,
+                call: 1,
+                task: TASK.into(),
+                result: "stopped".into(),
+                failed: true,
+                stopped: true,
+            }
+        );
+
+        // No notice: the model stopped it. Stopping it again says it had ended.
+        call_then_ok(&server, "stop_subagent", r#"{"id":1}"#).await;
+        prompt(&mut handle, "stop it again").await;
+        // The prompt goes alone, with no notice before it.
+        assert_eq!(last_output(&server, 4).await, "stop it again");
+        let again = last_output(&server, 5).await;
+        assert!(
+            again
+                .as_str()
+                .unwrap()
+                .ends_with("It had ended before it could be stopped."),
+            "{again}"
+        );
+    }
+
     #[tokio::test]
     async fn a_subagent_shares_the_sessions_mode_and_rules() {
         let server = MockServer::start().await;
@@ -747,9 +1104,10 @@ mod tests {
             task: "Check the memory.\nUse system_info.".into(),
             result: "9 of 32 GB free".into(),
             failed: false,
+            stopped: false,
         };
         assert_eq!(
-            finished.notice(),
+            finished.notice().unwrap(),
             "[Background subagent 2 (\"Check the memory.…\") finished: 9 of 32 GB free]"
         );
         let failed = Finished {
@@ -757,7 +1115,12 @@ mod tests {
             failed: true,
             ..finished
         };
-        assert!(failed.notice().ends_with("failed: server down]"));
+        assert!(failed.notice().unwrap().ends_with("failed: server down]"));
+        let stopped = Finished {
+            stopped: true,
+            ..failed
+        };
+        assert_eq!(stopped.notice(), None, "the model stopped it");
 
         let long = "x".repeat(200);
         assert_eq!(short(&long), format!("{}…", "x".repeat(TASK_CHARS)));

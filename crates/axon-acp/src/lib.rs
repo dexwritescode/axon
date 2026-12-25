@@ -95,8 +95,8 @@ impl Idle {
                             let _ = task_connection
                                 .send_notification(SessionNotification::new(id.clone(), update));
                         }
-                        Some(Event::SubagentFinished { call, result, failed, .. }) => {
-                            let update = subagent_finished(call, result, failed);
+                        Some(Event::SubagentFinished { call, result, failed, stopped, .. }) => {
+                            let update = subagent_finished(call, result, failed, stopped);
                             let _ = task_connection
                                 .send_notification(SessionNotification::new(id.clone(), update));
                         }
@@ -350,8 +350,9 @@ impl Prompt<'_> {
                     call,
                     result,
                     failed,
+                    stopped,
                     ..
-                } => self.update(subagent_finished(call, result, failed))?,
+                } => self.update(subagent_finished(call, result, failed, stopped))?,
                 Event::ContextLimit { tokens } => events.limit = tokens,
                 // ACP's usage update needs the context size too.
                 Event::ContextUsed { tokens } => {
@@ -604,15 +605,22 @@ fn command_finished(call: u64, exit: Exit, output: String) -> SessionUpdate {
 }
 
 /// A background subagent's end, as an update of its `run_subagent` call.
-fn subagent_finished(call: u64, result: String, failed: bool) -> SessionUpdate {
+fn subagent_finished(call: u64, result: String, failed: bool, stopped: bool) -> SessionUpdate {
     let status = if failed {
         ToolCallStatus::Failed
     } else {
         ToolCallStatus::Completed
     };
+    let text = if stopped {
+        "Stopped".to_string()
+    } else {
+        result
+    };
+    // For clients to tell one the model stopped from one that failed.
     let fields = ToolCallUpdateFields::new()
         .status(status)
-        .content(vec![ToolCallContent::from(result)]);
+        .content(vec![ToolCallContent::from(text)])
+        .raw_output(serde_json::json!({ "stopped": stopped }));
     SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(call.to_string(), fields))
 }
 
@@ -1429,9 +1437,10 @@ mod tests {
         test.core.send(end).await;
         response(pending).await.unwrap();
 
-        for (failed, status) in [
-            (false, ToolCallStatus::Completed),
-            (true, ToolCallStatus::Failed),
+        for (failed, stopped, status, text) in [
+            (false, false, ToolCallStatus::Completed, "9 GB free"),
+            (true, false, ToolCallStatus::Failed, "9 GB free"),
+            (true, true, ToolCallStatus::Failed, "Stopped"),
         ] {
             let finished = Event::SubagentFinished {
                 id: 1,
@@ -1439,6 +1448,7 @@ mod tests {
                 task: "check the memory".into(),
                 result: "9 GB free".into(),
                 failed,
+                stopped,
             };
             test.core.send(finished).await;
 
@@ -1449,7 +1459,11 @@ mod tests {
             assert_eq!(update.fields.status, Some(status));
             assert_eq!(
                 update.fields.content,
-                Some(vec![ToolCallContent::from("9 GB free")])
+                Some(vec![ToolCallContent::from(text)])
+            );
+            assert_eq!(
+                update.fields.raw_output,
+                Some(serde_json::json!({ "stopped": stopped }))
             );
         }
     }

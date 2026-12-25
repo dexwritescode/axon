@@ -424,7 +424,7 @@ fn last_lines(output: &str) -> String {
 }
 
 /// Like "4m 3s".
-fn duration(took: Duration) -> String {
+pub(crate) fn duration(took: Duration) -> String {
     let secs = took.as_secs();
     match (secs / 3600, secs / 60 % 60, secs % 60) {
         (0, 0, s) => format!("{s}s"),

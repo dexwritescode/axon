@@ -172,6 +172,30 @@ pub(crate) fn schemas() -> Vec<ChatCompletionTools> {
             }),
         ),
         schema(
+            "subagent_status",
+            "How a background subagent (started by run_subagent with background: true) is doing: \
+             its plan and latest step while it runs, or how it ended and its report.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer", "description": "The background subagent's number"}
+                },
+                "required": ["id"]
+            }),
+        ),
+        schema(
+            "stop_subagent",
+            "Stop a background subagent (started by run_subagent with background: true), and \
+             any command it is running. You are told how far it got.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer", "description": "The background subagent's number"}
+                },
+                "required": ["id"]
+            }),
+        ),
+        schema(
             "ask_user",
             "Ask the user a question and wait for the answer. Use it only when you can't go on without something only the user knows; ask one short question.",
             json!({
@@ -186,8 +210,9 @@ pub(crate) fn schemas() -> Vec<ChatCompletionTools> {
 }
 
 /// The schemas of the tools in `names`, in the usual order; all of them
-/// but `run_subagent` when `names` is None. `command_output` and
-/// `stop_command` come with `run_command`.
+/// but `run_subagent` (and what comes with it) when `names` is None.
+/// `command_output` and `stop_command` come with `run_command`;
+/// `subagent_status` and `stop_subagent` with `run_subagent`.
 pub(crate) fn enabled(names: Option<&[String]>) -> Vec<ChatCompletionTools> {
     let mut tools = schemas();
     match names {
@@ -195,10 +220,16 @@ pub(crate) fn enabled(names: Option<&[String]>) -> Vec<ChatCompletionTools> {
             let named = |name: &str| names.iter().any(|named| named == name);
             tools.retain(|tool| match self::name(tool) {
                 "command_output" | "stop_command" => named("run_command"),
+                "subagent_status" | "stop_subagent" => named("run_subagent"),
                 name => named(name),
             });
         }
-        None => tools.retain(|tool| self::name(tool) != "run_subagent"),
+        None => tools.retain(|tool| {
+            !matches!(
+                self::name(tool),
+                "run_subagent" | "subagent_status" | "stop_subagent"
+            )
+        }),
     }
     tools
 }
@@ -211,7 +242,12 @@ pub(crate) fn for_subagent(tools: &[ChatCompletionTools]) -> Vec<ChatCompletionT
         .filter(|tool| {
             !matches!(
                 self::name(tool),
-                "run_subagent" | "ask_user" | "command_output" | "stop_command"
+                "run_subagent"
+                    | "subagent_status"
+                    | "stop_subagent"
+                    | "ask_user"
+                    | "command_output"
+                    | "stop_command"
             )
         })
         .map(|tool| match self::name(tool) {
@@ -299,6 +335,10 @@ pub(crate) enum Action {
     /// `run_subagent`: run `task` with a subagent, waiting for its report
     /// unless in the `background`.
     Subagent { task: String, background: bool },
+    /// `subagent_status`: how background subagent `id` is doing.
+    SubagentStatus { id: u64 },
+    /// `stop_subagent`: stop background subagent `id`.
+    StopSubagent { id: u64 },
 }
 
 /// Run a tool call inside `cwd`: what it produced, or an error message for the model.
@@ -327,6 +367,12 @@ pub(crate) fn run(cwd: &Path, name: &str, args: &str) -> Result<Action, String> 
         "update_plan" => plan::parse(&args).map(Action::Plan),
         "command_output" => command_output(&args),
         "stop_command" => Ok(Action::StopCommand {
+            id: optional_usize(&args, "id")?.ok_or("id is required")? as u64,
+        }),
+        "subagent_status" => Ok(Action::SubagentStatus {
+            id: optional_usize(&args, "id")?.ok_or("id is required")? as u64,
+        }),
+        "stop_subagent" => Ok(Action::StopSubagent {
             id: optional_usize(&args, "id")?.ok_or("id is required")? as u64,
         }),
         _ => Err(format!("unknown tool: {name}")),
@@ -469,9 +515,15 @@ mod tests {
         };
 
         let mut all = names(schemas());
-        all.retain(|name| name != "run_subagent");
+        all.retain(|name| {
+            !["run_subagent", "subagent_status", "stop_subagent"].contains(&name.as_str())
+        });
         assert_eq!(names(enabled(None)), all, "run_subagent only when named");
-        assert!(names(enabled(Some(&["run_subagent".into()]))) == ["run_subagent"]);
+        assert_eq!(
+            names(enabled(Some(&["run_subagent".into()]))),
+            ["run_subagent", "subagent_status", "stop_subagent"],
+            "status and stop come with it"
+        );
         assert_eq!(
             names(enabled(Some(&["grep".into(), "read_file".into()]))),
             ["read_file", "grep"]
