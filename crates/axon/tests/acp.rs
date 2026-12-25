@@ -1,6 +1,8 @@
 //! `axon acp` as a client sees it: the real binary over stdio, with the
 //! core's model requests answered by a mock server.
 
+use std::collections::BTreeMap;
+use std::path::Path;
 use std::time::Duration;
 
 use agent_client_protocol::schema::ProtocolVersion;
@@ -13,6 +15,30 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
+
+/// The environment for the binary: the model at `url`, sessions in
+/// `sessions` and `home` as the home folder. The caller's own settings are
+/// blanked, which axon reads as unset: when axon runs these tests itself,
+/// they inherit its profile.
+fn environment(url: &str, sessions: &Path, home: &Path) -> BTreeMap<String, String> {
+    let mut env: BTreeMap<String, String> = std::env::vars_os()
+        .filter_map(|(name, _)| name.into_string().ok())
+        .filter(|name| name.starts_with("AXON_") || name.starts_with("OPENAI_"))
+        .map(|name| (name, String::new()))
+        .collect();
+    env.extend(
+        [
+            ("AXON_BACKEND", "openai"),
+            ("AXON_MODEL", "m"),
+            ("OPENAI_BASE_URL", url),
+            ("AXON_SESSIONS_DIR", sessions.to_str().unwrap()),
+            // So the MCP servers in the real ~/.axon aren't started.
+            ("HOME", home.to_str().unwrap()),
+        ]
+        .map(|(name, value)| (name.to_string(), value.to_string())),
+    );
+    env
+}
 
 /// A streamed chat completion made of these chunk deltas, the last one
 /// finishing with `finish`.
@@ -51,16 +77,15 @@ async fn a_prompt_runs_a_turn_with_a_tool_call_through_the_binary() {
     let work = tempfile::tempdir().unwrap();
     std::fs::write(work.path().join("notes.txt"), "milk\n").unwrap();
     let sessions = tempfile::tempdir().unwrap();
-    // So the MCP servers in the real ~/.axon aren't started.
     let home = tempfile::tempdir().unwrap();
     let agent = AcpAgent::new(
         AcpAgentConfig::new(env!("CARGO_BIN_EXE_axon"))
             .arg("acp")
-            .env("AXON_BACKEND", "openai")
-            .env("OPENAI_BASE_URL", format!("{}/v1", server.uri()))
-            .env("AXON_MODEL", "m")
-            .env("AXON_SESSIONS_DIR", sessions.path().to_str().unwrap())
-            .env("HOME", home.path().to_str().unwrap()),
+            .envs(environment(
+                &format!("{}/v1", server.uri()),
+                sessions.path(),
+                home.path(),
+            )),
     );
     let (update_tx, mut updates) = mpsc::unbounded_channel();
     let cwd = work.path().canonicalize().unwrap();
@@ -149,10 +174,11 @@ async fn a_broken_mcp_file_fails_new_session_with_a_message_naming_it() {
     let agent = AcpAgent::new(
         AcpAgentConfig::new(env!("CARGO_BIN_EXE_axon"))
             .arg("acp")
-            .env("AXON_BACKEND", "openai")
-            .env("OPENAI_BASE_URL", "http://127.0.0.1:1/v1")
-            .env("AXON_SESSIONS_DIR", sessions.path().to_str().unwrap())
-            .env("HOME", home.path().to_str().unwrap()),
+            .envs(environment(
+                "http://127.0.0.1:1/v1",
+                sessions.path(),
+                home.path(),
+            )),
     );
     let cwd = work.path().canonicalize().unwrap();
 
@@ -207,11 +233,11 @@ async fn a_signal_kills_the_background_commands_on_the_way_out() {
     let home = tempfile::tempdir().unwrap();
     let mut axon = tokio::process::Command::new(env!("CARGO_BIN_EXE_axon"))
         .arg("acp")
-        .env("AXON_BACKEND", "openai")
-        .env("OPENAI_BASE_URL", format!("{}/v1", server.uri()))
-        .env("AXON_MODEL", "m")
-        .env("AXON_SESSIONS_DIR", sessions.path())
-        .env("HOME", home.path())
+        .envs(environment(
+            &format!("{}/v1", server.uri()),
+            sessions.path(),
+            home.path(),
+        ))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .kill_on_drop(true)
