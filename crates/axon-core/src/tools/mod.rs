@@ -153,16 +153,20 @@ pub(crate) fn schemas() -> Vec<ChatCompletionTools> {
             }),
         ),
         schema(
-            "start_task",
-            "Start a background task: an agent of its own does the work while you and the user go \
-             on talking, and you are told its result before the user's next message after it ends. \
-             Use it for work of several steps the user can wait for, or when they ask for something \
-             in the background. The task doesn't see this conversation and can't ask the user \
-             anything, so give it everything it needs. Once it's started, just tell the user you're on it.",
+            "run_subagent",
+            "Hand work to a subagent: an agent of its own with a fresh context and your tools, \
+             under the same permissions. Use it for work that would fill your context: searches \
+             across many files, explorations, self-contained changes. Only its report comes back. \
+             It doesn't see this conversation and can't ask the user anything, so give it \
+             everything it needs and say what to report. By default you wait for its report, as \
+             with any tool. With background: true it runs while you and the user go on, and you \
+             are told its report before the user's next message after it ends; then just tell \
+             the user you're on it.",
             json!({
                 "type": "object",
                 "properties": {
-                    "task": {"type": "string", "description": "The whole instruction, standing on its own: what to do, where, and what to report"}
+                    "task": {"type": "string", "description": "The whole instruction, standing on its own: what to do, where, and what to report"},
+                    "background": {"type": "boolean", "description": "Run it in the background instead of waiting for its report; defaults to false"}
                 },
                 "required": ["task"]
             }),
@@ -182,7 +186,7 @@ pub(crate) fn schemas() -> Vec<ChatCompletionTools> {
 }
 
 /// The schemas of the tools in `names`, in the usual order; all of them
-/// but `start_task` when `names` is None. `command_output` and
+/// but `run_subagent` when `names` is None. `command_output` and
 /// `stop_command` come with `run_command`.
 pub(crate) fn enabled(names: Option<&[String]>) -> Vec<ChatCompletionTools> {
     let mut tools = schemas();
@@ -194,20 +198,20 @@ pub(crate) fn enabled(names: Option<&[String]>) -> Vec<ChatCompletionTools> {
                 name => named(name),
             });
         }
-        None => tools.retain(|tool| self::name(tool) != "start_task"),
+        None => tools.retain(|tool| self::name(tool) != "run_subagent"),
     }
     tools
 }
 
-/// The tools a background task gets of `tools`: no tasks of its own, no
+/// The tools a subagent gets of `tools`: no subagents of its own, no
 /// questions, and commands in the foreground only.
-pub(crate) fn for_task(tools: &[ChatCompletionTools]) -> Vec<ChatCompletionTools> {
+pub(crate) fn for_subagent(tools: &[ChatCompletionTools]) -> Vec<ChatCompletionTools> {
     tools
         .iter()
         .filter(|tool| {
             !matches!(
                 self::name(tool),
-                "start_task" | "ask_user" | "command_output" | "stop_command"
+                "run_subagent" | "ask_user" | "command_output" | "stop_command"
             )
         })
         .map(|tool| match self::name(tool) {
@@ -292,8 +296,9 @@ pub(crate) enum Action {
     StopCommand { id: u64 },
     /// `update_plan`: the model's whole plan, replacing the last one.
     Plan(Vec<axon_protocol::Step>),
-    /// `start_task`: run `task` in the background.
-    StartTask { task: String },
+    /// `run_subagent`: run `task` with a subagent, waiting for its report
+    /// unless in the `background`.
+    Subagent { task: String, background: bool },
 }
 
 /// Run a tool call inside `cwd`: what it produced, or an error message for the model.
@@ -312,9 +317,12 @@ pub(crate) fn run(cwd: &Path, name: &str, args: &str) -> Result<Action, String> 
         "edit_file" => write::edit_file(cwd, &args).map(Action::Write),
         "run_command" => shell::run_command(&args).map(Action::Run),
         "ask_user" => ask(&args),
-        "start_task" => match required_str(&args, "task")?.trim() {
+        "run_subagent" => match required_str(&args, "task")?.trim() {
             "" => Err("task must be a non-empty string".into()),
-            task => Ok(Action::StartTask { task: task.into() }),
+            task => Ok(Action::Subagent {
+                task: task.into(),
+                background: optional_bool(&args, "background")?.unwrap_or(false),
+            }),
         },
         "update_plan" => plan::parse(&args).map(Action::Plan),
         "command_output" => command_output(&args),
@@ -461,9 +469,9 @@ mod tests {
         };
 
         let mut all = names(schemas());
-        all.retain(|name| name != "start_task");
-        assert_eq!(names(enabled(None)), all, "start_task only when named");
-        assert!(names(enabled(Some(&["start_task".into()]))) == ["start_task"]);
+        all.retain(|name| name != "run_subagent");
+        assert_eq!(names(enabled(None)), all, "run_subagent only when named");
+        assert!(names(enabled(Some(&["run_subagent".into()]))) == ["run_subagent"]);
         assert_eq!(
             names(enabled(Some(&["grep".into(), "read_file".into()]))),
             ["read_file", "grep"]
@@ -498,10 +506,10 @@ mod tests {
     }
 
     #[test]
-    fn a_task_gets_no_tasks_questions_or_background_commands() {
-        let tools = for_task(&schemas());
+    fn a_subagent_gets_no_subagents_questions_or_background_commands() {
+        let tools = for_subagent(&schemas());
         let names: Vec<&str> = tools.iter().map(name).collect();
-        for gone in ["start_task", "ask_user", "command_output", "stop_command"] {
+        for gone in ["run_subagent", "ask_user", "command_output", "stop_command"] {
             assert!(!names.contains(&gone), "{gone}");
         }
         let ChatCompletionTools::Function(run) =
@@ -522,12 +530,20 @@ mod tests {
     }
 
     #[test]
-    fn start_task_needs_a_task() {
-        let start = |args| run(Path::new("."), "start_task", args);
+    fn run_subagent_needs_a_task_and_waits_unless_in_the_background() {
+        let start = |args| run(Path::new("."), "run_subagent", args);
         assert_eq!(
             start(r#"{"task": " check it "}"#),
-            Ok(Action::StartTask {
-                task: "check it".into()
+            Ok(Action::Subagent {
+                task: "check it".into(),
+                background: false,
+            })
+        );
+        assert_eq!(
+            start(r#"{"task": "check it", "background": true}"#),
+            Ok(Action::Subagent {
+                task: "check it".into(),
+                background: true,
             })
         );
         assert_eq!(

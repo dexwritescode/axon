@@ -1,0 +1,80 @@
+# Subagents
+
+**Status:** Built 2026-12-24 as background tasks (`start_task`), renamed and extended 2026-12-25:
+`run_subagent`, waiting for the report by default. Tested by tool, session, TUI and ACP tests, and
+live against a local model through the real binary.
+
+The model can hand work to a subagent with its `run_subagent` tool: an agent of its own with a
+fresh context and the session's tools, under the same permissions. Only its report comes back, so
+its reading and searching don't fill the conversation's context. The model either waits for the
+report, as with any tool call, or runs the subagent in the background and goes on.
+
+`run_subagent` is offered only when the profile lists it in `tools`.
+
+## The tool
+
+`run_subagent` takes:
+
+- `task`: the whole instruction. The subagent doesn't see the conversation, so the instruction has
+  to stand on its own and say what to report.
+- `background` (default `false`): run it while the conversation goes on, instead of waiting.
+
+The subagent is the same either way. What differs is the conversation's side:
+
+- **Waiting** (the default): the call runs until the subagent ends, and its report is the tool's
+  output. The turn goes on with it, so the model can use it right away (open the file the subagent
+  found, say).
+- **In the background:** the call returns at once ("Started background subagent 1."), and the turn
+  goes on and ends as usual. The report comes when the subagent ends ([below](#in-the-background)).
+
+## The subagent
+
+It runs with:
+
+- the same model, working directory and MCP servers as the session;
+- the profile's system prompt, plus a line saying it's a subagent, can't ask the user anything, and
+  its last reply is its report, which goes back to the agent that asked;
+- the task as its first message;
+- its own history, plan, files seen and request limit (`AXON_MAX_TURN_REQUESTS`).
+
+Its tools are the session's, minus `run_subagent` (one level deep), `ask_user`, `command_output`
+and `stop_command`. `run_command` runs in the foreground only, with its usual timeout; a call with
+`background: true` is refused.
+
+**Its report** is its last reply; a long one keeps its first 8 KB and last 4 KB. A subagent that
+fails (a model error, the request limit, a reply cut off at the token limit, no reply at all)
+reports why instead, and a waiting call fails with it.
+
+Its steps aren't shown or saved; only its approval requests and its report are.
+
+## Permissions
+
+A subagent follows the session's [rules and mode](profiles.md#permissions). The mode is read as
+each call comes up, so switching it (Shift+Tab in the TUI) applies to running subagents too. The
+"always" rules the user added apply as well, and deny rules refuse as always.
+
+- **Waiting:** a call that needs approval asks the user, as the session's own calls do (the TUI's
+  prompt, an ACP permission request). "Always" adds the rule to the session. Rejecting without a
+  reason stops the subagent and ends the turn, so the user can say what they want instead;
+  rejecting with a reason lets the subagent hear it and go on.
+- **In the background:** nobody can answer, so a call that would ask is refused: the model is told
+  it needs approval, which a background subagent can't ask for. In `ask` mode it runs only what
+  the rules allow and the read-only tools; in `auto` mode, or with the
+  [unattended profile](profiles.md#permissions), only deny rules stop it.
+
+Cancelling the turn stops a waiting subagent. A background one stops when the session ends.
+
+## In the background
+
+Like a [background command](acp.md#background-commands):
+
+- **The model** is told with the next prompt: a notice comes before the prompt's text, saved with
+  that turn. For example, `[Background subagent 1 ("Check the system memory.") finished: 9 of 32
+  GB free.]`, or `failed: <why>`. The notice repeats the task's first line, cut to 80 characters.
+- **The frontend** gets `SubagentFinished`, between turns only: one that ends during a turn is
+  reported right after it.
+  - The TUI shows `◆ subagent 1 finished · <task>` (its first line, cut to 80 characters), then the
+    report.
+  - Over ACP it's a `tool_call_update` on the `run_subagent` call: status `completed` (or
+    `failed`), with the report as its content. ACP has no turns the agent starts by itself, so to
+    let the model act on it, the client sends a prompt, such as "A background subagent finished."

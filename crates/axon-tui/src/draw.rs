@@ -1078,16 +1078,16 @@ mod tests {
     }
 
     #[test]
-    fn a_finished_task_shows_its_title_then_its_result() {
+    fn a_finished_subagent_shows_its_title_then_its_result() {
         let line = Committed::Finished {
-            title: "task 1 finished · check".into(),
+            title: "subagent 1 finished · check".into(),
             failed: false,
             text: "9 GB free\nall good\n".into(),
         };
         assert_eq!(
             text(committed(&line, 80, COMMITTED_DIFF_ROWS), 80),
             [
-                "  ◆   task 1 finished · check",
+                "  ◆   subagent 1 finished · check",
                 "      9 GB free",
                 "      all good"
             ]

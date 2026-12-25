@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::pin::pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -26,11 +27,11 @@ use crate::mcp::Mcp;
 use crate::message::Message;
 use crate::model::{Delta, ModelClient, RequestPause, ServerError, ToolCall, ToolCalls};
 use crate::permissions::{Decision, Permissions, Rule, always, runs_unasked};
-use crate::tasks::{TASK_PROMPT, Tasks};
+use crate::subagents::{self, Ended, SUBAGENT_PROMPT, Subagents};
 use crate::tools::{self, Action, Printed, Seen};
 
 const CANCELLED: &str = "cancelled by user";
-const REJECTED: &str = "the user rejected this tool call";
+pub(crate) const REJECTED: &str = "the user rejected this tool call";
 const SKIPPED: &str = "not run: the user rejected an earlier tool call";
 const NO_ANSWER: &str = "The user didn't answer.";
 pub(crate) const EMPTY: &str = "Your last reply was empty: no text and no tool call. \
@@ -71,12 +72,12 @@ pub(crate) struct Agent {
     /// The tools offered to the model; it can't run any other.
     pub(crate) tools: Vec<ChatCompletionTools>,
     /// Runs the offered tools that come from MCP servers; shared with the
-    /// session's background tasks.
+    /// session's subagents.
     pub(crate) mcp: Arc<Mcp>,
     /// Which file writes and commands run or are refused without asking.
     pub(crate) permissions: Permissions,
     /// What calls no rule decides do; starts as `permissions.mode`. Shared
-    /// with the session's background tasks, so a switch applies to them too.
+    /// with the session's subagents, so a switch applies to them too.
     pub(crate) mode: Arc<Mutex<PermissionMode>>,
     /// Allow rules the user added with "always", after `permissions.allow`;
     /// shared like `mode`.
@@ -101,12 +102,15 @@ pub(crate) struct Agent {
     pub(crate) keep_exchanges: usize,
     /// Which of the model's reasoning goes back to it.
     pub(crate) reasoning_history: ReasoningHistory,
-    /// The model's context size; shared with the session's background tasks.
+    /// The model's context size; shared with the session's subagents.
     pub(crate) context: Arc<Context>,
     /// The model's plan as it last set it; empty without one.
     pub(crate) plan: Mutex<Vec<Step>>,
-    /// Tasks started with `start_task`, running on across turns.
-    pub(crate) tasks: Tasks,
+    /// Subagents started in the background, running on across turns.
+    pub(crate) subagents: Subagents,
+    /// The last tool call's id; shared with the session's subagents, so a
+    /// subagent's approval requests never take an id the session used.
+    pub(crate) calls: Arc<AtomicU64>,
 }
 
 /// A request's size in tokens, its prompt and reply, as the server measured
@@ -127,18 +131,17 @@ impl Agent {
     /// tool calls not yet run are answered with "cancelled by user".
     /// File changes, commands and questions wait for an answer on `answers`; a
     /// rejection ends the turn, so the user can say what they want instead.
-    /// Without `answers` (a background task), a call that would ask is
+    /// Without `answers` (a background subagent), a call that would ask is
     /// refused instead.
     /// A reply with neither text nor tool calls is answered once, telling the
     /// model so, before the next request; a second one in a row ends the turn.
-    /// Each tool call takes the next id after `last_call`, which the session
+    /// Each tool call takes the next id after `calls`, which the session
     /// keeps across turns so an old answer can't match a new call.
     pub(crate) async fn turn(
         &self,
         history: &mut Vec<Message>,
         events: &mpsc::Sender<Event>,
         mut answers: Option<&mut mpsc::UnboundedReceiver<Answer>>,
-        last_call: &mut u64,
         cancel: &CancellationToken,
         compacted: &mut Option<Summary>,
     ) -> Result<StopReason> {
@@ -286,9 +289,8 @@ impl Agent {
                 } else if rejected {
                     SKIPPED.to_string()
                 } else {
-                    *last_call += 1;
                     let asking = Asking {
-                        id: *last_call,
+                        id: self.calls.fetch_add(1, Ordering::Relaxed) + 1,
                         answers: answers.as_deref_mut(),
                         cancel,
                     };
@@ -576,12 +578,29 @@ impl Agent {
                     events.send(Event::Plan { steps }).await?;
                     Outcome::output("Plan updated.".into())
                 }
-                Ok(Action::StartTask { task }) => {
-                    let number = self.tasks.start(self.for_task(), task, id);
+                Ok(Action::Subagent {
+                    task,
+                    background: true,
+                }) => {
+                    let number = self.subagents.start(self.for_subagent(), task, id);
                     Outcome::output(format!(
-                        "Started background task {number}. You'll be told its result before \
+                        "Started background subagent {number}. You'll be told its report before \
                          the user's next message after it ends."
                     ))
+                }
+                Ok(Action::Subagent {
+                    task,
+                    background: false,
+                }) => {
+                    let agent = self.for_subagent();
+                    let answers = asking.answers.as_deref_mut();
+                    match subagents::run(&agent, &task, asking.cancel, answers, Some(events)).await
+                    {
+                        _ if asking.cancel.is_cancelled() => Outcome::cancelled(),
+                        Ended::Report(report) => Outcome::output(report),
+                        Ended::Failed(error) => Outcome::failed(format!("the subagent {error}")),
+                        Ended::Rejected => Outcome::rejected(),
+                    }
                 }
                 Ok(Action::Ask { question }) => match asking.question(question, events).await? {
                     Some(Some(answer)) => Outcome::output(answer),
@@ -600,15 +619,15 @@ impl Agent {
         Ok(outcome)
     }
 
-    /// An agent for a background task: the same model, folder, MCP servers,
-    /// rules and mode, with the task's line added to the system prompt and
-    /// its own tools (`tools::for_task`), files seen, plan and size.
-    pub(crate) fn for_task(&self) -> Agent {
+    /// An agent for a subagent: the same model, folder, MCP servers,
+    /// rules and mode, with the subagent line added to the system prompt and
+    /// its own tools (`tools::for_subagent`), files seen, plan and size.
+    pub(crate) fn for_subagent(&self) -> Agent {
         Agent {
             client: self.client.clone(),
             cwd: self.cwd.clone(),
-            system: format!("{}\n\n{TASK_PROMPT}", self.system),
-            tools: tools::for_task(&self.tools),
+            system: format!("{}\n\n{SUBAGENT_PROMPT}", self.system),
+            tools: tools::for_subagent(&self.tools),
             mcp: Arc::clone(&self.mcp),
             permissions: self.permissions.clone(),
             mode: Arc::clone(&self.mode),
@@ -623,7 +642,8 @@ impl Agent {
             reasoning_history: self.reasoning_history,
             context: Arc::clone(&self.context),
             plan: Mutex::default(),
-            tasks: Tasks::default(),
+            subagents: Subagents::default(),
+            calls: Arc::clone(&self.calls),
         }
     }
 
@@ -750,11 +770,11 @@ impl Outcome {
     }
 
     /// The call would ask the user, and nobody can be asked (a background
-    /// task): it didn't run.
+    /// subagent): it didn't run.
     fn needs_approval() -> Self {
         Self::failed(
-            "needs approval, which a background task can't ask for; do it another way or \
-             say so in your result"
+            "needs approval, which a background subagent can't ask for; do it another way \
+             or say so in your report"
                 .into(),
         )
     }
@@ -1759,7 +1779,6 @@ mod tests {
                 &mut history,
                 &events,
                 Some(&mut answers),
-                &mut 0,
                 &CancellationToken::new(),
                 &mut None,
             )
@@ -1814,7 +1833,6 @@ mod tests {
         let cancel = CancellationToken::new();
         let mut history = vec![ChatCompletionRequestUserMessage::from("go").into()];
         let (_approve, mut approvals) = mpsc::unbounded_channel();
-        let mut last_call = 0;
         let mut compacted = None;
         let mut seen = Vec::new();
         let stop = {
@@ -1822,7 +1840,6 @@ mod tests {
                 &mut history,
                 &events,
                 Some(&mut approvals),
-                &mut last_call,
                 &cancel,
                 &mut compacted,
             ));

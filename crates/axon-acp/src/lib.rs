@@ -95,8 +95,8 @@ impl Idle {
                             let _ = task_connection
                                 .send_notification(SessionNotification::new(id.clone(), update));
                         }
-                        Some(Event::TaskFinished { call, result, failed, .. }) => {
-                            let update = task_finished(call, result, failed);
+                        Some(Event::SubagentFinished { call, result, failed, .. }) => {
+                            let update = subagent_finished(call, result, failed);
                             let _ = task_connection
                                 .send_notification(SessionNotification::new(id.clone(), update));
                         }
@@ -346,12 +346,12 @@ impl Prompt<'_> {
                 Event::CommandFinished {
                     call, exit, output, ..
                 } => self.update(command_finished(call, exit, output))?,
-                Event::TaskFinished {
+                Event::SubagentFinished {
                     call,
                     result,
                     failed,
                     ..
-                } => self.update(task_finished(call, result, failed))?,
+                } => self.update(subagent_finished(call, result, failed))?,
                 Event::ContextLimit { tokens } => events.limit = tokens,
                 // ACP's usage update needs the context size too.
                 Event::ContextUsed { tokens } => {
@@ -603,8 +603,8 @@ fn command_finished(call: u64, exit: Exit, output: String) -> SessionUpdate {
     SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(call.to_string(), fields))
 }
 
-/// A background task's end, as an update of its `start_task` call.
-fn task_finished(call: u64, result: String, failed: bool) -> SessionUpdate {
+/// A background subagent's end, as an update of its `run_subagent` call.
+fn subagent_finished(call: u64, result: String, failed: bool) -> SessionUpdate {
     let status = if failed {
         ToolCallStatus::Failed
     } else {
@@ -1419,7 +1419,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_background_task_ending_between_turns_updates_its_start_task_call() {
+    async fn a_background_subagent_ending_between_turns_updates_its_call() {
         let mut test = start(Answer::Allow).await;
         let pending = test.prompt(&["check"]);
         test.core.next().await;
@@ -1433,7 +1433,7 @@ mod tests {
             (false, ToolCallStatus::Completed),
             (true, ToolCallStatus::Failed),
         ] {
-            let finished = Event::TaskFinished {
+            let finished = Event::SubagentFinished {
                 id: 1,
                 call: 4,
                 task: "check the memory".into(),

@@ -38,9 +38,9 @@ The model can ask you something mid-turn (its `ask_user` tool). The question sho
 
 When the model sets a [plan](plan.md) (its `update_plan` tool), the history shows it instead of the tool call: a line per step, `☑` done, `◐` in progress, `☐` to do. Each update shows the whole plan again.
 
-## Background commands and tasks
+## Background commands and subagents
 
-When a [background command](acp.md#background-commands) or [task](tasks.md) ends, the history shows a line with how it ended, `◆ command 1 exited with 2 · make` or `◆ task 1 finished · <task>`, then its last lines or its result. The model hears of it with your next prompt.
+When a [background command](acp.md#background-commands) or [background subagent](subagents.md#in-the-background) ends, the history shows a line with how it ended, `◆ command 1 exited with 2 · make` or `◆ subagent 1 finished · <task>`, then its last lines or its report. The model hears of it with your next prompt.
 
 ## Rejections with a reason
 
