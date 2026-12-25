@@ -119,6 +119,7 @@ pub(crate) fn agent(server: &MockServer, cwd: &Path) -> Agent {
     let cwd = cwd.canonicalize().unwrap();
     Agent {
         name: None,
+        worktree: None,
         agents: Default::default(),
         client: ModelClient::new(&config(api_url(server))),
         system: crate::prompt::system(&cwd),

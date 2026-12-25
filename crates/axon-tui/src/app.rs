@@ -845,13 +845,15 @@ impl App {
                 failed: true,
                 text: String::new(),
             }],
-            Event::SubagentLost { id, task } => {
+            Event::SubagentLost { id, task, worktree } => {
                 let called = self.called(id);
                 self.subagents.remove(&id);
                 vec![Committed::Finished {
                     title: format!("{called} was stopped when axon closed · {}", short(&task)),
                     failed: true,
-                    text: String::new(),
+                    text: worktree
+                        .map(|name| format!("What it did is in the worktree {name}."))
+                        .unwrap_or_default(),
                 }]
             }
             // The tool call shows it.
@@ -1015,6 +1017,7 @@ mod tests {
             call: 4,
             task: "Flash it.".into(),
             agent: None,
+            worktree: None,
         };
         assert_eq!(app.on_event(started), []);
         assert_eq!(app.subagents[&1].step, None);
@@ -1034,6 +1037,7 @@ mod tests {
             call: 5,
             task: "Check it.".into(),
             agent: None,
+            worktree: None,
         });
         assert_eq!(app.subagents[&2].step.as_deref(), Some("run_command"));
 
@@ -1059,6 +1063,7 @@ mod tests {
             call: 4,
             task: "Flash it.".into(),
             agent: Some("coder".into()),
+            worktree: None,
         });
         assert_eq!(app.called(1), "coder 1");
         assert_eq!(
@@ -1103,11 +1108,13 @@ mod tests {
                 call: 4,
                 task: "Check.".into(),
                 agent: None,
+                worktree: None,
             })
         };
         let lost = Past::Event(Event::SubagentLost {
             id: 1,
             task: "Check.".into(),
+            worktree: None,
         });
         let items = vec![started(1), lost];
         app.on_event(Event::History { items });
@@ -1125,6 +1132,7 @@ mod tests {
             Past::Event(Event::SubagentLost {
                 id: 2,
                 task: "Check it.\nReport.".into(),
+                worktree: None,
             }),
         ];
         let lost = |title: &str| Committed::Finished {

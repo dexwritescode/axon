@@ -146,6 +146,7 @@ deny = ["run_command(git push*)"]
 | `cwd` | The folder it works in: an absolute path, `~/...`, or with `${VAR}`. The session's when left out. The model sees it next to the description |
 | `system_prompt` | Its system prompt. Left out, it's Axon's own, not the profile's |
 | `tools` | The built-in tools it gets. Left out, all of them |
+| `worktree` | `true` gives each job a git worktree and a branch of its own; see [Worktrees](#worktrees). `false` by default |
 | `permissions` | Its rules and mode, as [above](#permissions). Left out, everything asks |
 
 - The user's instructions and its folder's `AGENTS.md` are added to its prompt.
@@ -154,6 +155,19 @@ deny = ["run_command(git push*)"]
 - The folder is looked up when the agent starts: if it's gone, the call fails and the model is told.
 - A name has letters, digits, `-` and `_`. `tools` in the profile has to list `run_subagent`.
 - In [evals](evals.md) agents run in `auto`, as the session does.
+
+### Worktrees
+
+With `worktree = true`, Axon makes a [git worktree](https://git-scm.com/docs/git-worktree) for each job before it starts, so the agent never works in your checkout:
+
+- It's `.axon/worktrees/<agent>-<number>` in the project, on a new branch of the same name, from the project's current commit. Changes you haven't committed aren't in it. Axon adds the folder to the repository's `.git/info/exclude`, so it doesn't show in `git status`.
+- The agent is told to commit to its branch, not to switch or merge, and to push only that branch, only when the task says so. Its file tools can't write outside the worktree; its commands can, so `permissions` has to say what may run.
+- `AGENTS.md` is read from the project's own folder, committed or not.
+- When the job ends, its report says where the work is: `[Its work is on the branch axon-coder-1, from 1a2b3c4: 2 commits. The worktree: …]`. So does stopping it. A worktree without any change is removed, with its branch.
+- Otherwise it stays, also after a failure or when Axon closes. The model can send the agent back to it with `run_subagent`'s `worktree` argument, for a follow-up. Two jobs can't use one at the same time.
+- Removing it is up to you: `git worktree remove .axon/worktrees/axon-coder-1`, and `git branch -d axon-coder-1` once it's merged.
+
+The folder has to be in a git project with a commit. Each worktree builds from nothing: a Rust project has a `target` folder per worktree.
 
 ## Errors
 

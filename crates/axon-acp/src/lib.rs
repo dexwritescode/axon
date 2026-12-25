@@ -1650,6 +1650,7 @@ mod tests {
             call: 4,
             task: "Fix it.".into(),
             agent: Some("coder".into()),
+            worktree: None,
         };
         test.core.send(started).await;
         let end = Event::TurnEnded {
