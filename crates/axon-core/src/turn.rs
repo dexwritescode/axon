@@ -34,6 +34,9 @@ use crate::worktree::Worktree;
 
 const CANCELLED: &str = "cancelled by user";
 pub(crate) const REJECTED: &str = "the user rejected this tool call";
+/// What a background subagent hears instead, when it may go on.
+pub(crate) const REJECTED_GO_ON: &str = "the user rejected this tool call, so don't get the same \
+    done another way. Go on with what doesn't depend on it, and say in your report what this left undone";
 const SKIPPED: &str = "not run: the user rejected an earlier tool call";
 const NO_ANSWER: &str = "The user didn't answer.";
 pub(crate) const EMPTY: &str = "Your last reply was empty: no text and no tool call. \
@@ -118,6 +121,9 @@ pub(crate) struct Agent {
     /// The waits before each retry of a request refused for a passing
     /// reason; none, and the refusal ends the turn.
     pub(crate) retry_waits: &'static [Duration],
+    /// The rejections without a reason, in a row, that end the turn; one the
+    /// user approves in between starts the count over.
+    pub(crate) max_rejections: usize,
     /// Each file's content hash as the model last read or wrote it.
     pub(crate) seen: Mutex<HashMap<PathBuf, u64>>,
     /// Commands started in the background, running on across turns.
@@ -158,7 +164,8 @@ impl Agent {
     /// `history` valid: a partial reply is kept without its tool calls, and
     /// tool calls not yet run are answered with "cancelled by user".
     /// File changes, commands and questions wait for an answer on `answers`; a
-    /// rejection ends the turn, so the user can say what they want instead.
+    /// rejection ends the turn, so the user can say what they want instead,
+    /// or, for a background subagent, only the last of `max_rejections`.
     /// A reply with neither text nor tool calls is answered once, telling the
     /// model so, before the next request; a second one in a row ends the turn.
     /// Each tool call takes the next id after `calls`, which the session
@@ -183,6 +190,7 @@ impl Agent {
         // Asked once a turn: a server that can't say would cost a probe per request.
         let mut asked = false;
         let mut requests = 0;
+        let mut rejections = 0;
         while self.max_requests.is_none_or(|max| requests < max) {
             requests += 1;
             if let Some(took) = took
@@ -306,7 +314,8 @@ impl Agent {
             }
             // A rejection without a reason ends the turn, so the user can say
             // what they want instead; one with a reason goes on, the model
-            // being told why. Either way the rest of the calls are skipped.
+            // being told why. A background subagent goes on after either, until
+            // `max_rejections`. In every case the rest of the calls are skipped.
             let mut rejected = false;
             let mut go_on = false;
             for call in reply.calls {
@@ -319,11 +328,22 @@ impl Agent {
                         id: self.calls.fetch_add(1, Ordering::Relaxed) + 1,
                         answers: &mut *answers,
                         cancel,
+                        rejections: &mut rejections,
                     };
-                    let outcome = self.run_tool(&call, events, asking).await?;
-                    let was = outcome.result == ToolResult::Rejected;
-                    rejected |= was;
-                    go_on |= was && outcome.reason.is_some();
+                    let mut outcome = self.run_tool(&call, events, asking).await?;
+                    if outcome.result == ToolResult::Rejected {
+                        rejected = true;
+                        if outcome.reason.is_some() {
+                            rejections = 0;
+                            go_on = true;
+                        } else {
+                            rejections += 1;
+                            go_on = rejections < self.max_rejections;
+                            if go_on {
+                                outcome.for_model = REJECTED_GO_ON.into();
+                            }
+                        }
+                    }
                     outcome.for_model
                 };
                 history.push(
@@ -711,6 +731,7 @@ impl Agent {
             max_requests: self.max_requests,
             request_pause: self.request_pause,
             retry_waits: self.retry_waits,
+            max_rejections: 1,
             seen: Mutex::default(),
             background: Background::default(),
             used: Mutex::default(),
@@ -759,6 +780,7 @@ impl Agent {
                 let texts = offered.iter().map(Rule::to_string).collect();
                 match asking.ask(change, texts, events).await? {
                     Some(UserReply::Approve { always }) => {
+                        *asking.rejections = 0;
                         if always {
                             self.add_rules(offered, events).await?;
                         }
@@ -922,6 +944,8 @@ struct Asking<'a> {
     id: u64,
     answers: &'a mut mpsc::UnboundedReceiver<Answer>,
     cancel: &'a CancellationToken,
+    /// The turn's rejections in a row, for an approval to start over.
+    rejections: &'a mut usize,
 }
 
 impl Asking<'_> {
