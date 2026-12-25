@@ -14,6 +14,7 @@ mod message;
 mod model;
 mod permissions;
 mod prompt;
+mod restart;
 mod session;
 mod store;
 mod subagents;

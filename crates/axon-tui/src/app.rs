@@ -248,6 +248,15 @@ pub(crate) enum Committed {
     },
 }
 
+/// A subagent's instruction as its lines show it: the first line, cut.
+fn short(task: &str) -> String {
+    let line = task.lines().next().unwrap_or_default();
+    match line.char_indices().nth(TASK_CHARS) {
+        Some((end, _)) => format!("{}…", &line[..end]),
+        None => line.to_string(),
+    }
+}
+
 /// The mode Shift+Tab switches to from `mode`.
 fn next_mode(mode: PermissionMode) -> PermissionMode {
     match mode {
@@ -771,17 +780,27 @@ impl App {
                     (false, true) => "failed",
                     (false, false) => "finished",
                 };
-                let line = task.lines().next().unwrap_or_default();
-                let task = match line.char_indices().nth(TASK_CHARS) {
-                    Some((end, _)) => format!("{}…", &line[..end]),
-                    None => line.to_string(),
-                };
                 vec![Committed::Finished {
-                    title: format!("subagent {id} {ending} · {task}"),
+                    title: format!("subagent {id} {ending} · {}", short(&task)),
                     failed,
                     text: result,
                 }]
             }
+            Event::CommandLost { id, command } => vec![Committed::Finished {
+                title: format!("command {id} was stopped when axon closed · {command}"),
+                failed: true,
+                text: String::new(),
+            }],
+            Event::SubagentLost { id, task } => vec![Committed::Finished {
+                title: format!(
+                    "subagent {id} was stopped when axon closed · {}",
+                    short(&task)
+                ),
+                failed: true,
+                text: String::new(),
+            }],
+            // The tool call shows it.
+            Event::CommandStarted { .. } | Event::SubagentStarted { .. } => Vec::new(),
             // Kept in the session for measuring; not shown.
             Event::Usage(_) => Vec::new(),
             Event::ModeChanged { mode } => {
@@ -905,6 +924,33 @@ mod tests {
             ]
         );
         assert!(app.finished.is_none() && app.turn.is_none());
+    }
+
+    #[test]
+    fn work_lost_when_axon_closed_shows_as_stopped() {
+        let mut app = App::default();
+        let items = vec![
+            Past::Event(Event::CommandLost {
+                id: 1,
+                command: "make".into(),
+            }),
+            Past::Event(Event::SubagentLost {
+                id: 2,
+                task: "Check it.\nReport.".into(),
+            }),
+        ];
+        let lost = |title: &str| Committed::Finished {
+            title: title.into(),
+            failed: true,
+            text: String::new(),
+        };
+        assert_eq!(
+            app.on_event(Event::History { items }),
+            [
+                lost("command 1 was stopped when axon closed · make"),
+                lost("subagent 2 was stopped when axon closed · Check it."),
+            ]
+        );
     }
 
     /// Background subagent 1 asks to run `make flash`, as tool call 7.

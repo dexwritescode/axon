@@ -14,7 +14,7 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::background::duration;
+use crate::background::{LOST, duration};
 use crate::message::Message;
 use crate::session::EVENT_BUFFER;
 use crate::turn::{Agent, Answer, REJECTED};
@@ -289,20 +289,43 @@ impl Finished {
     /// What the model is told, before the next prompt; nothing for one it
     /// stopped, since it knows.
     pub(crate) fn notice(&self) -> Option<String> {
-        if self.stopped {
-            return None;
+        past_notice(&self.event())
+    }
+}
+
+/// What the model is told of a subagent's end or loss in `event`; nothing
+/// for one it stopped.
+pub(crate) fn past_notice(event: &Event) -> Option<String> {
+    match event {
+        Event::SubagentFinished { stopped: true, .. } => None,
+        Event::SubagentFinished {
+            id,
+            task,
+            result,
+            failed,
+            ..
+        } => {
+            let ended = if *failed { "failed" } else { "finished" };
+            Some(format!(
+                "[Background subagent {id} (\"{}\") {ended}: {}]",
+                short(task),
+                cut(result)
+            ))
         }
-        let ended = if self.failed { "failed" } else { "finished" };
-        Some(format!(
-            "[Background subagent {} (\"{}\") {ended}: {}]",
-            self.id,
-            short(&self.task),
-            cut(&self.result)
-        ))
+        Event::SubagentLost { id, task } => Some(format!(
+            "[Background subagent {id} (\"{}\") {LOST}]",
+            short(task)
+        )),
+        _ => None,
     }
 }
 
 impl Subagents {
+    /// Number the subagents from after `last`, the last of an earlier run.
+    pub(crate) fn number_after(&self, last: u64) {
+        self.last.store(last, Ordering::Relaxed);
+    }
+
     /// Run `task` with `agent` in the background, for tool call `call`; its
     /// number. What it asks the user, and its end, go to the receiver.
     pub(crate) fn start(&self, agent: Agent, task: String, call: u64) -> u64 {
@@ -691,6 +714,11 @@ mod tests {
         assert_eq!(
             events[1..],
             [
+                Event::SubagentStarted {
+                    id: 1,
+                    call: 1,
+                    task: TASK.into(),
+                },
                 Event::ToolCallFinished {
                     id: 1,
                     result: ToolResult::Output(STARTED.into()),
@@ -1034,7 +1062,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn always_between_turns_is_saved_with_the_next_turn() {
+    async fn always_between_turns_is_saved_at_once() {
         let server = MockServer::start().await;
         let dir = TempDir::new().unwrap();
         let root = TempDir::new().unwrap();
@@ -1057,16 +1085,128 @@ mod tests {
             rule: "run_command(ls *)".into(),
         };
         assert_eq!(next_event(&mut handle).await, rule);
-        finished(&mut handle).await;
-        respond(&server, reply(&["Ok."])).await;
-        prompt(&mut handle, "thanks").await;
-
         drop(handle.commands);
         while handle.events.recv().await.is_some() {}
         let (_, saved) = Store::open(root.path(), dir.path(), "test-model", &Resume::Latest)
             .unwrap()
             .unwrap();
         assert!(saved.past.contains(&Past::Event(rule)));
+    }
+
+    /// End the session and start it again from its file; what it shows of
+    /// its past.
+    async fn restart(
+        server: &MockServer,
+        (root, dir): (&TempDir, &TempDir),
+        mut handle: SessionHandle,
+    ) -> (SessionHandle, Vec<Past>) {
+        drop(handle.commands);
+        while handle.events.recv().await.is_some() {}
+        let (store, saved) = Store::open(root.path(), dir.path(), "test-model", &Resume::Latest)
+            .unwrap()
+            .unwrap();
+        let agent = agent(server, dir.path());
+        *agent.mode.lock().unwrap() = PermissionMode::Auto;
+        let mut handle = spawn_saving(agent, store, saved, ()).await;
+        let Event::History { items } = next_event(&mut handle).await else {
+            panic!("the history first");
+        };
+        (handle, items)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_resumed_session_tells_what_was_lost_and_unheard_once_and_numbers_go_on() {
+        let server = MockServer::start().await;
+        let (root, dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let store = Store::new(root.path(), dir.path(), "test-model");
+        let first = agent(&server, dir.path());
+        *first.mode.lock().unwrap() = PermissionMode::Auto;
+        let mut handle = spawn_saving(first, store, Saved::default(), ()).await;
+        let task = json!({ "task": TASK, "background": true }).to_string();
+        let calls = [
+            ("c1", "run_subagent", task.as_str()),
+            (
+                "c2",
+                "run_command",
+                r#"{"command":"sleep 30","background":true}"#,
+            ),
+            (
+                "c3",
+                "run_command",
+                r#"{"command":"echo built","background":true}"#,
+            ),
+        ];
+        respond(&server, tool_calls(&calls)).await;
+        respond(&server, reply(&["On it."])).await;
+        respond_to_subagent(
+            &server,
+            reply(&["Late."]).set_delay(Duration::from_secs(30)),
+        )
+        .await;
+        prompt(&mut handle, "go").await;
+        assert!(matches!(
+            next_event(&mut handle).await,
+            Event::CommandFinished { id: 2, .. }
+        ));
+
+        let (mut handle, items) = restart(&server, (&root, &dir), handle).await;
+        let lost = [
+            Past::Event(Event::CommandLost {
+                id: 1,
+                command: "sleep 30".into(),
+            }),
+            Past::Event(Event::SubagentLost {
+                id: 1,
+                task: TASK.into(),
+            }),
+        ];
+        assert_eq!(items[items.len() - 2..], lost);
+        assert!(items.iter().any(|item| matches!(
+            item,
+            Past::Event(Event::CommandFinished { id: 2, output, .. }) if output == "built"
+        )));
+
+        // Not answered yet, they're still to be told after another restart.
+        let (again, items) = restart(&server, (&root, &dir), handle).await;
+        handle = again;
+        assert_eq!(items.iter().filter(|item| lost.contains(item)).count(), 2);
+        respond(&server, start_in_background()).await;
+        respond(&server, reply(&["Again."])).await;
+        respond_to_subagent(&server, reply(&["Fine."])).await;
+        let events = prompt(&mut handle, "and?").await;
+        let gone = "was still running when axon closed, which stopped it. It may have done part \
+            of its work.]";
+        let notices = format!(
+            "[Background command 2 (`echo built`) exited with code 0. Its last lines:\nbuilt]\n\n\
+             [Background command 1 (`sleep 30`) {gone}\n\n\
+             [Background subagent 1 (\"{TASK}\") {gone}\n\nand?"
+        );
+        let told = |sent: &[Value]| {
+            let has = |messages: &&Value| {
+                let messages = messages.as_array().unwrap();
+                messages.iter().any(|m| m["content"] == notices.as_str())
+            };
+            sent.iter().filter(has).count()
+        };
+        assert_eq!(told(&sent_messages(&server).await), 2, "both its requests");
+        assert!(events.contains(&Event::SubagentStarted {
+            id: 2,
+            call: 1,
+            task: TASK.into(),
+        }));
+        finished(&mut handle).await;
+
+        // Heard, only the new one's report is told after the next restart.
+        let (mut handle, _) = restart(&server, (&root, &dir), handle).await;
+        respond(&server, reply(&["Ok."])).await;
+        prompt(&mut handle, "so?").await;
+        let sent = sent_messages(&server).await;
+        let last = sent.last().unwrap().as_array().unwrap().last().unwrap();
+        assert_eq!(
+            last["content"],
+            format!("[Background subagent 2 (\"{TASK}\") finished: Fine.]\n\nso?")
+        );
     }
 
     #[tokio::test]

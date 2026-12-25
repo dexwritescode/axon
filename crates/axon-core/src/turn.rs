@@ -556,11 +556,19 @@ impl Agent {
                         .await?
                     {
                         Ok(()) => match self.background.start(&run, &self.cwd, id) {
-                            Ok(number) => Outcome::output(format!(
-                                "Started in the background as command {number}. See its output \
-                                 with command_output; you'll be told when it ends, unless you \
-                                 stop it with stop_command."
-                            )),
+                            Ok(number) => {
+                                let started = Event::CommandStarted {
+                                    id: number,
+                                    call: id,
+                                    command: run.command().to_string(),
+                                };
+                                events.send(started).await?;
+                                Outcome::output(format!(
+                                    "Started in the background as command {number}. See its \
+                                     output with command_output; you'll be told when it ends, \
+                                     unless you stop it with stop_command."
+                                ))
+                            }
                             Err(error) => Outcome::failed(error),
                         },
                         Err(outcome) => outcome,
@@ -599,7 +607,13 @@ impl Agent {
                     task,
                     background: true,
                 }) => {
-                    let number = self.subagents.start(self.for_subagent(), task, id);
+                    let number = self.subagents.start(self.for_subagent(), task.clone(), id);
+                    let started = Event::SubagentStarted {
+                        id: number,
+                        call: id,
+                        task,
+                    };
+                    events.send(started).await?;
                     Outcome::output(format!(
                         "Started background subagent {number}. You'll be told its report before \
                          the user's next message after it ends."
@@ -2369,6 +2383,11 @@ mod tests {
                         "run_command(exit 1 *)"
                     ]),
                     subagent: None,
+                },
+                Event::CommandStarted {
+                    id: 1,
+                    call: 1,
+                    command: command.into(),
                 },
                 finished(1, ToolResult::Output(STARTED.into())),
                 delta("On it."),

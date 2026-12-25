@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,12 +19,17 @@ const KEEP_BYTES: usize = 1024 * 1024;
 /// What `command_output` shows at most: its first and last bytes.
 const SHOW_HEAD_BYTES: usize = 8 * 1024;
 const SHOW_TAIL_BYTES: usize = 24 * 1024;
+/// What the model is told of work that axon's end stopped.
+pub(crate) const LOST: &str = "was still running when axon closed, which stopped it. It may have \
+    done part of its work.";
 /// The lines a finished command's notice shows.
 const LAST_LINES: usize = 20;
 const LAST_BYTES: usize = 4 * 1024;
 
 /// A session's background commands. Dropping it kills those still running.
 pub(crate) struct Background {
+    /// The last number given.
+    last: AtomicU64,
     commands: Mutex<BTreeMap<u64, Arc<Command>>>,
     /// Ids of commands that ended, for the session.
     finished: mpsc::UnboundedSender<u64>,
@@ -36,6 +42,7 @@ impl Default for Background {
     fn default() -> Self {
         let (finished, receiver) = mpsc::unbounded_channel();
         Self {
+            last: AtomicU64::new(0),
             commands: Mutex::default(),
             finished,
             receiver: Mutex::new(Some(receiver)),
@@ -105,7 +112,38 @@ impl Finished {
     }
 }
 
+/// What the model is told, on resuming, of a command of an earlier run in
+/// `event`: its end or loss. Nothing for one it stopped, since it knows.
+pub(crate) fn past_notice(event: &Event) -> Option<String> {
+    match event {
+        Event::CommandFinished {
+            exit: Exit::Cancelled,
+            ..
+        } => None,
+        Event::CommandFinished {
+            id,
+            command,
+            exit,
+            output,
+            ..
+        } => Some(format!(
+            "[Background command {id} (`{command}`) {}. {}]",
+            ending(*exit),
+            last_lines(output)
+        )),
+        Event::CommandLost { id, command } => {
+            Some(format!("[Background command {id} (`{command}`) {LOST}]"))
+        }
+        _ => None,
+    }
+}
+
 impl Background {
+    /// Number the commands from after `last`, the last of an earlier run.
+    pub(crate) fn number_after(&self, last: u64) {
+        self.last.store(last, Ordering::Relaxed);
+    }
+
     /// Start `run` in `cwd` for tool call `call`; its number, or why it
     /// couldn't start. When it ends, its number goes to the receiver.
     pub(crate) fn start(&self, run: &Run, cwd: &Path, call: u64) -> Result<u64, String> {
@@ -120,12 +158,11 @@ impl Background {
             stop: self.stop.child_token(),
             done: CancellationToken::new(),
         });
-        let id = {
-            let mut commands = self.commands.lock().expect("background lock");
-            let id = commands.keys().next_back().map_or(1, |last| last + 1);
-            commands.insert(id, Arc::clone(&command));
-            id
-        };
+        let id = self.last.fetch_add(1, Ordering::Relaxed) + 1;
+        self.commands
+            .lock()
+            .expect("background lock")
+            .insert(id, Arc::clone(&command));
         let (session, finished) = (self.stop.clone(), self.finished.clone());
         tokio::spawn(async move {
             let _done = command.done.clone().drop_guard();

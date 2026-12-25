@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 use crate::compact::{Plan, Summary, has_exchange};
 use crate::mcp::Started;
 use crate::message::Message;
+use crate::restart::{self, Restart};
 use crate::store::{Saved, Store, Turn};
 use crate::subagents::{Ask, News};
 use crate::turn::{Agent, Answer};
@@ -44,7 +45,7 @@ async fn run(
     mut agent: Agent,
     mcp: impl Future<Output = Started> + Send,
     mut store: Store,
-    saved: Saved,
+    mut saved: Saved,
     mut commands: mpsc::Receiver<Command>,
     events: mpsc::Sender<Event>,
 ) {
@@ -77,11 +78,29 @@ async fn run(
         _ => None,
     });
     agent.added.lock().expect("added lock").extend(added);
+    // Its background commands and subagents were stopped when axon closed.
+    // Saved, so they're told once.
+    let found = Restart::of(&saved.past);
+    agent.background.number_after(found.last_command);
+    agent.subagents.number_after(found.last_subagent);
+    let mut unsaved = None;
+    if !found.lost.is_empty() {
+        unsaved = save(&mut store, found.lost.clone());
+        saved.past.extend(found.lost.into_iter().map(Past::Event));
+    }
+    // Background commands and subagents that ended since the last prompt,
+    // for the model.
+    let mut notices = restart::unheard(&saved.past);
     if !saved.past.is_empty() {
         let items = saved.past;
         if events.send(Event::History { items }).await.is_err() {
             return;
         }
+    }
+    if let Some(error) = unsaved
+        && events.send(error).await.is_err()
+    {
+        return;
     }
     for message in started.errors {
         if events.send(Event::Error { message }).await.is_err() {
@@ -90,9 +109,6 @@ async fn run(
     }
 
     let mut history = saved.history;
-    // Background commands and tasks that ended since the last prompt, for
-    // the model.
-    let mut notices = Vec::new();
     let mut finished = agent.background.receiver().expect("the session's receiver");
     let mut subagents = agent.subagents.receiver().expect("the session's receiver");
     // What background subagents ask the user, oldest first. The first one is
@@ -100,8 +116,6 @@ async fn run(
     // again after.
     let mut asks: VecDeque<Ask> = VecDeque::new();
     let mut out = false;
-    // Rules added by answers to them, to save with the next turn.
-    let mut rules = Vec::new();
 
     loop {
         if !out {
@@ -113,7 +127,7 @@ async fn run(
             Some(id) = finished.recv() => {
                 if let Some(finished) = agent.background.finished(id) {
                     notices.extend(finished.notice());
-                    if events.send(finished.event()).await.is_err() {
+                    if !tell(&mut store, &events, finished.event()).await {
                         return;
                     }
                 }
@@ -125,16 +139,13 @@ async fn run(
                         asks.push_back(ask);
                         continue;
                     }
-                    News::Rule(event) => {
-                        rules.push(event.clone());
-                        event
-                    }
+                    News::Rule(event) => event,
                     News::Finished(finished) => {
                         notices.extend(finished.notice());
                         finished.event()
                     }
                 };
-                if events.send(event).await.is_err() {
+                if !tell(&mut store, &events, event).await {
                     return;
                 }
                 continue;
@@ -164,9 +175,6 @@ async fn run(
                     }
                 }
                 let mut record = Turn::new(text.clone());
-                for rule in rules.drain(..) {
-                    record.record(&rule);
-                }
                 let before = history.len();
                 let told = std::mem::take(&mut notices);
                 let input = with_notices(&told, text);
@@ -291,6 +299,25 @@ async fn run(
             Command::Cancel => {}
         }
     }
+}
+
+/// Save `events`, which came between turns; the error to show if it fails.
+fn save(store: &mut Store, events: Vec<Event>) -> Option<Event> {
+    let e = store.append(Turn::between(events)).err()?;
+    let message = format!("could not save the session: {e:#}");
+    Some(Event::Error { message })
+}
+
+/// Save `event`, which came between turns, and send it to the frontend;
+/// false if the frontend is gone.
+async fn tell(store: &mut Store, events: &mpsc::Sender<Event>, event: Event) -> bool {
+    let error = save(store, vec![event.clone()]);
+    for event in std::iter::once(event).chain(error) {
+        if events.send(event).await.is_err() {
+            return false;
+        }
+    }
+    true
 }
 
 /// Give `answer` to the first of `asks` if it's `out` and the one answered;
