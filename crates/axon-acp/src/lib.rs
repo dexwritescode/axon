@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -32,6 +33,8 @@ const ALLOW: &str = "allow";
 const REJECT: &str = "reject";
 /// The one field of the form that asks the user a question.
 const ANSWER: &str = "answer";
+
+type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Why serving ACP stopped.
 #[derive(Debug, thiserror::Error)]
@@ -72,22 +75,51 @@ impl Events {
 }
 
 /// Reads a session's events while no prompt runs: tells the client about
-/// background commands that end, and keeps any other event for the next
-/// prompt (such as an MCP server's error when the session starts).
+/// background commands and subagents that end, asks it what background
+/// subagents ask, and keeps any other event for the next prompt (such as an
+/// MCP server's error when the session starts).
 struct Idle {
     stop: oneshot::Sender<()>,
     events: oneshot::Receiver<Events>,
 }
 
 impl Idle {
-    fn start(connection: &ConnectionTo<Client>, id: String, mut events: Events) -> Self {
+    fn start(
+        connection: &ConnectionTo<Client>,
+        id: String,
+        cwd: PathBuf,
+        commands: mpsc::Sender<Command>,
+        forms: bool,
+        mut events: Events,
+    ) -> Self {
         let (stop, mut stopped) = oneshot::channel();
         let (give, given) = oneshot::channel();
         let task_connection = connection.clone();
         let task = async move {
+            let asker = Asker {
+                connection: &task_connection,
+                id: &id,
+                cwd: &cwd,
+                forms,
+            };
+            // A background subagent's request at the client; the session
+            // sends one at a time. The next prompt stops waiting for it: the
+            // session sends it again after that turn.
+            let mut asking: Option<BoxFuture<'_, Option<Command>>> = None;
             loop {
                 tokio::select! {
+                    // An answer already here counts, even with a prompt waiting.
                     biased;
+                    answer = async { asking.as_mut().expect("checked").await },
+                        if asking.is_some() =>
+                    {
+                        asking = None;
+                        // Cancelled, it isn't answered: it comes again after
+                        // the next turn.
+                        if let Some(answer) = answer {
+                            let _ = commands.send(answer).await;
+                        }
+                    }
                     _ = &mut stopped => break,
                     event = events.receiver.recv() => match event {
                         Some(Event::CommandFinished { call, exit, output, .. }) => {
@@ -99,6 +131,19 @@ impl Idle {
                             let update = subagent_finished(call, result, failed, stopped);
                             let _ = task_connection
                                 .send_notification(SessionNotification::new(id.clone(), update));
+                        }
+                        Some(Event::ApprovalRequested { id, change, subagent: Some(by), .. }) => {
+                            asking = Some(Box::pin(async move {
+                                let approve = asker.approve(id, change, Some(by)).await?;
+                                Some(approval(id, approve))
+                            }));
+                        }
+                        Some(Event::QuestionAsked { id, question, subagent: Some(by) }) => {
+                            asking = Some(Box::pin(async move {
+                                let question = format!("Subagent {by}: {question}");
+                                let answer = asker.question(id, question).await?;
+                                Some(Command::Answer { id, answer })
+                            }));
                         }
                         Some(event) => events.early.push_back(event),
                         None => break,
@@ -134,7 +179,7 @@ async fn serve_on(
     let (for_new, for_prompt, for_cancel) = (sessions.clone(), sessions.clone(), sessions);
     // Whether the client can show a form, so the model's questions reach the user.
     let forms = Arc::new(AtomicBool::new(false));
-    let for_prompt_forms = forms.clone();
+    let (for_new_forms, for_prompt_forms) = (forms.clone(), forms.clone());
     Agent
         .builder()
         .name("Axon")
@@ -162,10 +207,18 @@ async fn serve_on(
                             early: VecDeque::new(),
                             limit: None,
                         };
+                        let idle = Idle::start(
+                            &connection,
+                            id.clone(),
+                            request.cwd.clone(),
+                            handle.commands.clone(),
+                            for_new_forms.load(Ordering::Relaxed),
+                            events,
+                        );
                         let session = Session {
                             cwd: request.cwd,
                             commands: handle.commands,
-                            idle: Some(Idle::start(&connection, id.clone(), events)),
+                            idle: Some(idle),
                         };
                         lock(&for_new).insert(id.clone(), session);
                         responder.respond(NewSessionResponse::new(id.clone()))?;
@@ -204,11 +257,13 @@ async fn serve_on(
                 let forms = for_prompt_forms.load(Ordering::Relaxed);
                 connection.spawn(async move {
                     let prompt = Prompt {
-                        connection: &task_connection,
-                        id: &id,
-                        cwd: &cwd,
+                        asker: Asker {
+                            connection: &task_connection,
+                            id: &id,
+                            cwd: &cwd,
+                            forms,
+                        },
                         commands: &commands,
-                        forms,
                     };
                     let Some(mut events) = idle.take().await else {
                         drop(lock(&sessions).remove(&id));
@@ -218,18 +273,30 @@ async fn serve_on(
                     // After an error the turn may still be running, so its
                     // events can't go to the next prompt: drop the session,
                     // which cancels the turn. Otherwise read its events again
-                    // until the next prompt.
+                    // until the next prompt. The response goes first, so the
+                    // client hears the turn end before a subagent asks; the
+                    // lock keeps the next prompt out until then.
                     let mut sessions = lock(&sessions);
-                    match (&stop, sessions.get_mut(&id)) {
-                        (Ok(_), Some(session)) => {
-                            session.idle = Some(Idle::start(&task_connection, id.clone(), events));
-                        }
-                        _ => drop(sessions.remove(&id)),
-                    }
-                    drop(sessions);
                     match stop {
-                        Ok(stop) => responder.respond(PromptResponse::new(stop)),
-                        Err(e) => responder.respond_with_error(e),
+                        Ok(stop) => {
+                            let responded = responder.respond(PromptResponse::new(stop));
+                            if let Some(session) = sessions.get_mut(&id) {
+                                let connection = &task_connection;
+                                session.idle = Some(Idle::start(
+                                    connection,
+                                    id.clone(),
+                                    cwd.clone(),
+                                    commands.clone(),
+                                    forms,
+                                    events,
+                                ));
+                            }
+                            responded
+                        }
+                        Err(e) => {
+                            drop(sessions.remove(&id));
+                            responder.respond_with_error(e)
+                        }
                     }
                 })
             },
@@ -254,12 +321,8 @@ async fn serve_on(
 
 /// One `session/prompt` in flight.
 struct Prompt<'a> {
-    connection: &'a ConnectionTo<Client>,
-    id: &'a str,
-    cwd: &'a Path,
+    asker: Asker<'a>,
     commands: &'a mpsc::Sender<Command>,
-    /// The client can show a form: questions go to the user.
-    forms: bool,
 }
 
 impl Prompt<'_> {
@@ -308,33 +371,32 @@ impl Prompt<'_> {
                         fields,
                     )))?
                 }
+                // A background subagent asked just before this prompt, which
+                // withdrew it: it comes again after the turn.
+                Event::ApprovalRequested {
+                    subagent: Some(_), ..
+                }
+                | Event::QuestionAsked {
+                    subagent: Some(_), ..
+                } => {}
                 Event::ApprovalRequested { id, change, .. } => {
-                    let approve = self.ask(id, change).await;
+                    let approve = self.asker.approve(id, change, None).await;
                     self.commands
-                        .send(Command::Approval {
-                            id,
-                            approve,
-                            // ACP's permission options carry no text, so the
-                            // user says why with the next prompt.
-                            reason: None,
-                            always: false,
-                        })
+                        .send(approval(id, approve.unwrap_or(false)))
                         .await
                         .map_err(|_| ended())?;
                 }
-                Event::QuestionAsked { id, question } => {
+                Event::QuestionAsked { id, question, .. } => {
                     // The core sends nothing while it waits for the answer,
                     // unless the turn was cancelled: then the form is left
                     // to the client and the turn's end is relayed.
-                    let answer = match self.forms {
-                        true => tokio::select! {
-                            answer = self.question(id, question) => answer,
-                            event = events.next() => {
-                                next = Some(event.ok_or_else(ended)?);
-                                continue;
-                            }
-                        },
-                        false => None,
+                    let answer = tokio::select! {
+                        biased;
+                        answer = self.asker.question(id, question) => answer.flatten(),
+                        event = events.next() => {
+                            next = Some(event.ok_or_else(ended)?);
+                            continue;
+                        }
                     };
                     self.commands
                         .send(Command::Answer { id, answer })
@@ -373,22 +435,52 @@ impl Prompt<'_> {
     }
 
     fn update(&self, update: SessionUpdate) -> Result<(), Error> {
-        self.connection
-            .send_notification(SessionNotification::new(self.id.to_string(), update))
+        let id = self.asker.id.to_string();
+        self.asker
+            .connection
+            .send_notification(SessionNotification::new(id, update))
     }
+}
 
-    /// Ask the client to approve `change` for tool call `id`. Anything but
-    /// the allow option, including a cancelled request or an error, rejects it.
+/// The answer to the approval request of tool call `id`. ACP's permission
+/// options carry no text, so the user says why with the next prompt.
+fn approval(id: u64, approve: bool) -> Command {
+    Command::Approval {
+        id,
+        approve,
+        reason: None,
+        always: false,
+    }
+}
+
+/// Asks the client of session `id` for approvals and answers.
+#[derive(Clone, Copy)]
+struct Asker<'a> {
+    connection: &'a ConnectionTo<Client>,
+    id: &'a str,
+    cwd: &'a Path,
+    /// The client can show a form: questions go to the user.
+    forms: bool,
+}
+
+impl Asker<'_> {
+    /// Ask the client to approve `change` for tool call `id`, of background
+    /// subagent `subagent` if given; `None` when the client cancelled the
+    /// request. Anything but the allow option, an error too, rejects it.
     /// On `session/cancel` the client must answer a pending request with
     /// cancelled (ACP requires it); until it does, this waits.
-    async fn ask(&self, id: u64, change: Change) -> bool {
+    async fn approve(&self, id: u64, change: Change, subagent: Option<u64>) -> Option<bool> {
+        let title = |what: String| match subagent {
+            Some(by) => format!("Subagent {by}: {what}"),
+            None => what,
+        };
         let fields = match change {
             Change::WriteFile {
                 path,
                 old_text,
                 new_text,
             } => ToolCallUpdateFields::new()
-                .title(format!("Write {path}"))
+                .title(title(format!("Write {path}")))
                 .content(vec![ToolCallContent::Diff(
                     Diff::new(self.cwd.join(&path), new_text).old_text(old_text),
                 )]),
@@ -396,14 +488,14 @@ impl Prompt<'_> {
                 command,
                 background,
             } => {
-                let title = match background {
+                let what = match background {
                     true => format!("Run {command} (in the background)"),
                     false => format!("Run {command}"),
                 };
-                ToolCallUpdateFields::new().title(title)
+                ToolCallUpdateFields::new().title(title(what))
             }
             Change::CallTool { tool, args } => ToolCallUpdateFields::new()
-                .title(format!("Call {tool}"))
+                .title(title(format!("Call {tool}")))
                 .raw_input(serde_json::from_str(&args).ok()),
         };
         let options = vec![
@@ -416,40 +508,46 @@ impl Prompt<'_> {
             options,
         );
         match self.connection.send_request(request).block_task().await {
-            Ok(response) => matches!(
-                response.outcome,
-                RequestPermissionOutcome::Selected(selected) if selected.option_id.to_string() == ALLOW
-            ),
-            Err(_) => false,
+            Ok(response) => match response.outcome {
+                RequestPermissionOutcome::Selected(selected) => {
+                    Some(selected.option_id.to_string() == ALLOW)
+                }
+                RequestPermissionOutcome::Cancelled => None,
+                _ => Some(false),
+            },
+            Err(_) => Some(false),
         }
     }
-}
 
-impl Prompt<'_> {
     /// Ask the user `question` for tool call `id` with a one-field form
-    /// (`elicitation/create`): their answer, or `None` when they declined,
-    /// cancelled, left it empty, or the request failed. Like a permission
-    /// request, this waits until the client answers.
-    async fn question(&self, id: u64, question: String) -> Option<String> {
+    /// (`elicitation/create`): their answer, `Some(None)` when they declined,
+    /// left it empty, the request failed or the client can't show forms, or
+    /// `None` when they cancelled it. Like a permission request, this waits
+    /// until the client answers.
+    async fn question(&self, id: u64, question: String) -> Option<Option<String>> {
+        if !self.forms {
+            return Some(None);
+        }
         let scope = ElicitationSessionScope::new(self.id.to_string())
             .tool_call_id(ToolCallId::from(id.to_string()));
         let field = StringPropertySchema::new().title("Answer".to_string());
         let schema = ElicitationSchema::new().property(ANSWER, field, true);
         let request =
             CreateElicitationRequest::new(ElicitationFormMode::new(scope, schema), question);
-        let response = self
-            .connection
-            .send_request(request)
-            .block_task()
-            .await
-            .ok()?;
-        let ElicitationAction::Accept(accepted) = response.action else {
-            return None;
+        let Ok(response) = self.connection.send_request(request).block_task().await else {
+            return Some(None);
         };
-        match accepted.content?.remove(ANSWER)? {
-            ElicitationContentValue::String(answer) if !answer.trim().is_empty() => Some(answer),
+        let content = match response.action {
+            ElicitationAction::Accept(accepted) => accepted.content,
+            ElicitationAction::Cancel => return None,
             _ => None,
-        }
+        };
+        Some(match content.and_then(|mut fields| fields.remove(ANSWER)) {
+            Some(ElicitationContentValue::String(answer)) if !answer.trim().is_empty() => {
+                Some(answer)
+            }
+            _ => None,
+        })
     }
 }
 
@@ -1288,6 +1386,7 @@ mod tests {
                 id: 3,
                 change,
                 always: vec![],
+                subagent: None,
             })
             .await;
         let Command::Approval {
@@ -1468,6 +1567,133 @@ mod tests {
         }
     }
 
+    /// Background subagent 1 asks to run `make flash`, as tool call `id`.
+    fn subagent_asks(id: u64) -> Event {
+        Event::ApprovalRequested {
+            id,
+            change: Change::RunCommand {
+                command: "make flash".into(),
+                background: false,
+            },
+            always: vec![],
+            subagent: Some(1),
+        }
+    }
+
+    /// Whether the core gets no command for a while.
+    async fn nothing_sent(core: &mut Core) -> bool {
+        tokio::time::timeout(Duration::from_millis(100), core.commands.recv())
+            .await
+            .is_err()
+    }
+
+    async fn received<T>(from: &mut mpsc::UnboundedReceiver<T>) -> T {
+        tokio::time::timeout(Duration::from_secs(5), from.recv())
+            .await
+            .expect("nothing came")
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_background_subagent_asks_for_approval_between_turns() {
+        for (answer, approved) in [
+            (Answer::Allow, true),
+            (Answer::Reject, false),
+            (Answer::Fail, false),
+        ] {
+            let mut test = start(answer).await;
+            test.core.send(subagent_asks(7)).await;
+
+            let Command::Approval { id, approve, .. } = test.core.next().await else {
+                panic!("expected an approval");
+            };
+            assert_eq!((id, approve), (7, approved));
+            let asked = received(&mut test.asked).await;
+            assert_eq!(asked.tool_call.tool_call_id.to_string(), "7");
+            assert_eq!(
+                asked.tool_call.fields.title.as_deref(),
+                Some("Subagent 1: Run make flash")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_request_between_turns_isnt_answered_and_one_crossing_a_prompt_isnt_sent() {
+        let mut test = start(Answer::Cancel).await;
+        test.core.send(subagent_asks(7)).await;
+        received(&mut test.asked).await;
+        assert!(nothing_sent(&mut test.core).await);
+
+        // It crossed the prompt, which withdrew it.
+        let pending = test.prompt(&["hi"]);
+        assert!(matches!(test.core.next().await, Command::Prompt { .. }));
+        test.core.send(subagent_asks(7)).await;
+        let end = Event::TurnEnded {
+            stop: StopReason::EndTurn,
+        };
+        test.core.send(end).await;
+        response(pending).await.unwrap();
+        assert!(test.asked.try_recv().is_err());
+
+        // Sent again after the turn, it's asked again.
+        test.core.send(subagent_asks(7)).await;
+        received(&mut test.asked).await;
+    }
+
+    #[tokio::test]
+    async fn a_background_subagents_question_is_a_form_between_turns() {
+        let question = Event::QuestionAsked {
+            id: 7,
+            question: "Which port?".into(),
+            subagent: Some(1),
+        };
+        for (reply, expected) in [
+            (Some(accept("ttyUSB0")), Some("ttyUSB0")),
+            (Some(Reply::Decline), None),
+            (None, None),
+        ] {
+            let forms = reply.is_some();
+            let mut test = start_with(Answer::Allow, reply).await;
+            test.core.send(question.clone()).await;
+            let Command::Answer { id: 7, answer } = test.core.next().await else {
+                panic!("expected an answer");
+            };
+            assert_eq!(answer.as_deref(), expected);
+            if forms {
+                let asked = received(&mut test.questioned).await;
+                assert_eq!(asked.message, "Subagent 1: Which port?");
+            }
+        }
+
+        let mut test = start_with(Answer::Allow, Some(Reply::Cancel)).await;
+        test.core.send(question.clone()).await;
+        received(&mut test.questioned).await;
+        assert!(nothing_sent(&mut test.core).await);
+    }
+
+    #[tokio::test]
+    async fn a_prompt_goes_through_while_a_subagents_form_is_open() {
+        let mut test = start_with(Answer::Allow, Some(Reply::Hang)).await;
+        let question = Event::QuestionAsked {
+            id: 7,
+            question: "Which port?".into(),
+            subagent: Some(1),
+        };
+        test.core.send(question).await;
+        received(&mut test.questioned).await;
+        // Other news still comes while it's open.
+        test.core.send(command_finished_event(Exit::Code(0))).await;
+        next_update(&mut test).await;
+
+        let pending = test.prompt(&["hi"]);
+        assert!(matches!(test.core.next().await, Command::Prompt { .. }));
+        let end = Event::TurnEnded {
+            stop: StopReason::EndTurn,
+        };
+        test.core.send(end).await;
+        response(pending).await.unwrap();
+    }
+
     #[tokio::test]
     async fn events_sent_before_a_prompt_reach_it_and_a_command_ending_meanwhile_too() {
         let mut test = start(Answer::Allow).await;
@@ -1609,6 +1835,7 @@ mod tests {
             .send(Event::QuestionAsked {
                 id: 4,
                 question: "Which colour?".into(),
+                subagent: None,
             })
             .await;
         let Command::Answer { id, answer } = test.core.next().await else {
@@ -1686,6 +1913,7 @@ mod tests {
             .send(Event::QuestionAsked {
                 id: 4,
                 question: "Which colour?".into(),
+                subagent: None,
             })
             .await;
         // The client cancels but leaves its form open.

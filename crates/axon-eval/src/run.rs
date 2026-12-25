@@ -434,6 +434,7 @@ pub(crate) mod tests {
                             id: 4,
                             change,
                             always: vec![],
+                            subagent: None,
                         })
                         .await;
                         let Some(Command::Approval { approve: false, .. }) =

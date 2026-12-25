@@ -29,27 +29,28 @@ const RESULT_TAIL: usize = 4 * 1024;
 
 /// The line added to a subagent's system prompt.
 pub(crate) const SUBAGENT_PROMPT: &str = "You are a subagent: another agent handed you this \
-    task, and your last reply goes back to it, not to the user. You can't ask the user anything, \
-    so work it out on your own. End with a report of what you found or did, in full, with file \
-    paths and line numbers where they help, and what went wrong if anything did.";
+    task, and your last reply goes back to it, not to the user. Work it out on your own; ask the \
+    user only what you can't find out, if you have a tool for it. End with a report of what you \
+    found or did, in full, with file paths and line numbers where they help, \
+    and what went wrong if anything did.";
 
 /// A session's subagents running in the background. Dropping it stops them.
 pub(crate) struct Subagents {
     last: AtomicU64,
     started: Mutex<BTreeMap<u64, Arc<Running>>>,
-    finished: mpsc::UnboundedSender<Finished>,
-    receiver: Mutex<Option<mpsc::UnboundedReceiver<Finished>>>,
+    news: mpsc::UnboundedSender<News>,
+    receiver: Mutex<Option<mpsc::UnboundedReceiver<News>>>,
     /// Fires when the session ends.
     stop: CancellationToken,
 }
 
 impl Default for Subagents {
     fn default() -> Self {
-        let (finished, receiver) = mpsc::unbounded_channel();
+        let (news, receiver) = mpsc::unbounded_channel();
         Self {
             last: AtomicU64::new(0),
             started: Mutex::default(),
-            finished,
+            news,
             receiver: Mutex::new(Some(receiver)),
             stop: CancellationToken::new(),
         }
@@ -62,8 +63,44 @@ impl Drop for Subagents {
     }
 }
 
+/// What the session hears from its background subagents.
+pub(crate) enum News {
+    /// One asks the user.
+    Asks(Ask),
+    /// The user approved a call of one's with "always": the `RuleAdded` event.
+    Rule(Event),
+    /// One ended.
+    Finished(Finished),
+}
+
+/// An approval request or question of a background subagent, which waits
+/// until the user answers it.
+pub(crate) struct Ask {
+    /// The tool call asking.
+    pub(crate) id: u64,
+    /// What the frontend is sent.
+    pub(crate) event: Event,
+    answers: mpsc::UnboundedSender<Answer>,
+    running: Arc<Running>,
+}
+
+impl Ask {
+    /// Whether the subagent still waits: not once it was stopped.
+    pub(crate) fn waits(&self) -> bool {
+        !self.answers.is_closed()
+    }
+
+    /// Give the subagent the user's answer; it goes on.
+    pub(crate) fn answer(self, answer: Answer) {
+        let mut progress = self.running.progress.lock().expect("progress lock");
+        progress.answered();
+        drop(progress);
+        let _ = self.answers.send(answer);
+    }
+}
+
 /// A background subagent the session started, running or ended.
-struct Running {
+pub(crate) struct Running {
     task: String,
     started: Instant,
     /// What it's doing, from its own events.
@@ -89,15 +126,17 @@ enum How {
 
 /// A subagent's plan and latest step, as its events tell them.
 #[derive(Default)]
-pub(crate) struct Progress {
+struct Progress {
     plan: Vec<Step>,
     latest: Option<Latest>,
 }
 
 enum Latest {
-    /// A tool call: what it is, when it started, and how it ended.
+    /// A tool call: what it is, what it waits for the user to give, when it
+    /// started (once approved, if it asked), and how it ended.
     Tool {
         what: String,
+        waits_for: Option<&'static str>,
         since: Instant,
         ended: Option<&'static str>,
     },
@@ -113,10 +152,13 @@ impl Progress {
             Event::ToolCallStarted { name, args, .. } => {
                 self.latest = Some(Latest::Tool {
                     what: call(name, args),
+                    waits_for: None,
                     since: Instant::now(),
                     ended: None,
                 })
             }
+            Event::ApprovalRequested { .. } => self.waits_for("approval"),
+            Event::QuestionAsked { .. } => self.waits_for("answer"),
             Event::ToolCallFinished { result, .. } => {
                 if let Some(Latest::Tool { ended, .. }) = &mut self.latest {
                     *ended = Some(match result {
@@ -133,6 +175,24 @@ impl Progress {
             }
             Event::TextDelta { .. } => self.latest = Some(Latest::Writing),
             _ => {}
+        }
+    }
+
+    /// The latest call asks the user for `answer`.
+    fn waits_for(&mut self, answer: &'static str) {
+        if let Some(Latest::Tool { waits_for, .. }) = &mut self.latest {
+            *waits_for = Some(answer);
+        }
+    }
+
+    /// The user answered the latest call.
+    fn answered(&mut self) {
+        if let Some(Latest::Tool {
+            waits_for, since, ..
+        }) = &mut self.latest
+        {
+            *waits_for = None;
+            *since = Instant::now();
         }
     }
 
@@ -156,8 +216,15 @@ impl Progress {
             Some(Latest::Writing) => "Latest step: writing its report.".to_string(),
             Some(Latest::Tool {
                 what,
+                waits_for: Some(answer),
+                ended: None,
+                ..
+            }) => format!("Latest step: {what} · waiting for the user's {answer}."),
+            Some(Latest::Tool {
+                what,
                 since,
                 ended: None,
+                ..
             }) => format!(
                 "Latest step: {what} · running for {}.",
                 duration(since.elapsed())
@@ -237,8 +304,7 @@ impl Finished {
 
 impl Subagents {
     /// Run `task` with `agent` in the background, for tool call `call`; its
-    /// number. When it ends, it goes to the receiver. Nobody can answer its
-    /// approvals, so a call that would ask is refused.
+    /// number. What it asks the user, and its end, go to the receiver.
     pub(crate) fn start(&self, agent: Agent, task: String, call: u64) -> u64 {
         let id = self.last.fetch_add(1, Ordering::Relaxed) + 1;
         let running = Arc::new(Running {
@@ -253,18 +319,17 @@ impl Subagents {
             .lock()
             .expect("started lock")
             .insert(id, Arc::clone(&running));
-        let (session, finished) = (self.stop.clone(), self.finished.clone());
+        let (session, news) = (self.stop.clone(), self.news.clone());
         tokio::spawn(async move {
             let _done = running.done.clone().drop_guard();
-            let ended = run(
-                &agent,
-                &task,
-                &running.stop,
-                None,
-                None,
-                Some(&running.progress),
-            )
-            .await;
+            let (answer, mut answers) = mpsc::unbounded_channel();
+            let shown = Shown::Session {
+                id,
+                running: &running,
+                answers: answer,
+                news: &news,
+            };
+            let ended = run(&agent, &task, &running.stop, &mut answers, shown).await;
             if session.is_cancelled() {
                 return; // the session ended; nobody to tell
             }
@@ -273,18 +338,26 @@ impl Subagents {
                 _ if stopped => (How::Stopped, "stopped".to_string(), true),
                 Ended::Report(report) => (How::Report(report.clone()), report, false),
                 Ended::Failed(error) => (How::Failed(error.clone()), error, true),
-                Ended::Rejected => unreachable!("nobody is asked"),
+                Ended::Rejected => {
+                    let progress = running.progress.lock().expect("progress lock");
+                    let what = match &progress.latest {
+                        Some(Latest::Tool { what, .. }) => what,
+                        _ => "a tool call",
+                    };
+                    let why = format!("the user rejected {what}");
+                    (How::Failed(why.clone()), why, true)
+                }
             };
             let took = running.started.elapsed();
             *running.ended.lock().expect("ended lock") = Some(End { how, took });
-            let _ = finished.send(Finished {
+            let _ = news.send(News::Finished(Finished {
                 id,
                 call,
                 task,
                 result,
                 failed,
                 stopped,
-            });
+            }));
         });
         id
     }
@@ -335,9 +408,9 @@ impl Subagents {
         })
     }
 
-    /// Where background subagents that ended arrive; there is one, for the
+    /// Where the background subagents' news arrives; there is one, for the
     /// session to take.
-    pub(crate) fn receiver(&self) -> Option<mpsc::UnboundedReceiver<Finished>> {
+    pub(crate) fn receiver(&self) -> Option<mpsc::UnboundedReceiver<News>> {
         self.receiver.lock().expect("receiver lock").take()
     }
 }
@@ -350,14 +423,67 @@ pub(crate) enum Ended {
     /// Why it stopped short.
     Failed(String),
     /// The user rejected one of its calls without a reason: they want to
-    /// step in, so the calling turn ends too.
+    /// step in, so a turn waiting for it ends too.
     Rejected,
 }
 
-/// Run `task` with `agent` to its end. Its approval requests (and the rules
-/// "always" adds) go to `shown`, answered on `answers`; without `answers`, a
-/// call that would ask is refused. Its other steps aren't shown, but go to
-/// `progress` if given.
+/// Where a subagent's approval requests and questions, and the rules
+/// "always" adds, go.
+pub(crate) enum Shown<'a> {
+    /// The events of the turn waiting for it.
+    Turn(&'a mpsc::Sender<Event>),
+    /// The session, which sends them between turns: background subagent
+    /// `id`, answered on `answers`. Its other steps go to its progress.
+    Session {
+        id: u64,
+        running: &'a Arc<Running>,
+        answers: mpsc::UnboundedSender<Answer>,
+        news: &'a mpsc::UnboundedSender<News>,
+    },
+}
+
+impl Shown<'_> {
+    async fn show(&self, mut event: Event) {
+        match self {
+            Shown::Turn(events) => {
+                if matches!(
+                    event,
+                    Event::ApprovalRequested { .. }
+                        | Event::QuestionAsked { .. }
+                        | Event::RuleAdded { .. }
+                ) {
+                    let _ = events.send(event).await;
+                }
+            }
+            Shown::Session {
+                id: number,
+                running,
+                answers,
+                news,
+            } => {
+                running.progress.lock().expect("progress lock").saw(&event);
+                let told = match &mut event {
+                    Event::ApprovalRequested { id, subagent, .. }
+                    | Event::QuestionAsked { id, subagent, .. } => {
+                        *subagent = Some(*number);
+                        News::Asks(Ask {
+                            id: *id,
+                            event,
+                            answers: answers.clone(),
+                            running: Arc::clone(running),
+                        })
+                    }
+                    Event::RuleAdded { .. } => News::Rule(event),
+                    _ => return,
+                };
+                let _ = news.send(told);
+            }
+        }
+    }
+}
+
+/// Run `task` with `agent` to its end. What it asks goes to `shown`,
+/// answered on `answers`.
 ///
 /// Boxed, with its type spelled out: it runs a turn, which can run it again
 /// from a tool call.
@@ -365,9 +491,8 @@ pub(crate) fn run<'a>(
     agent: &'a Agent,
     task: &'a str,
     cancel: &'a CancellationToken,
-    answers: Option<&'a mut mpsc::UnboundedReceiver<Answer>>,
-    shown: Option<&'a mpsc::Sender<Event>>,
-    progress: Option<&'a Mutex<Progress>>,
+    answers: &'a mut mpsc::UnboundedReceiver<Answer>,
+    shown: Shown<'a>,
 ) -> Pin<Box<dyn Future<Output = Ended> + Send + 'a>> {
     Box::pin(async move {
         let mut history: Vec<Message> =
@@ -383,17 +508,7 @@ pub(crate) fn run<'a>(
         };
         let show = async {
             while let Some(event) = steps.recv().await {
-                if let Some(progress) = progress {
-                    progress.lock().expect("progress lock").saw(&event);
-                }
-                if let Some(shown) = shown
-                    && matches!(
-                        event,
-                        Event::ApprovalRequested { .. } | Event::RuleAdded { .. }
-                    )
-                {
-                    let _ = shown.send(event).await;
-                }
+                shown.show(event).await;
             }
         };
         let (stop, ()) = tokio::join!(turn, show);
@@ -478,11 +593,12 @@ fn cut(result: &str) -> String {
 mod tests {
     use super::*;
     use crate::permissions::Permissions;
+    use crate::store::{Saved, Store};
     use crate::test_support::{
         agent, client_error, delta, end, prompt, prompt_answering, prompt_replying, reply, respond,
-        sent_messages, spawn_started, tool_calls,
+        sent_messages, spawn_saving, spawn_started, tool_calls,
     };
-    use axon_protocol::{Change, Command, PermissionMode, SessionHandle, ToolResult};
+    use axon_protocol::{Change, Command, Past, PermissionMode, Resume, SessionHandle, ToolResult};
     use serde_json::{Value, json};
     use std::sync::Arc;
     use std::time::Duration;
@@ -595,10 +711,10 @@ mod tests {
             }
         );
         // Its request: the profile's prompt with the task's line, the task,
-        // and no tasks of its own or questions.
+        // and no subagents of its own.
         let (messages, tools) = subagent_requests(&server).await;
         assert_eq!(messages[0], json!([{"role": "user", "content": TASK}]));
-        for gone in ["run_subagent", "ask_user", "command_output", "stop_command"] {
+        for gone in ["run_subagent", "command_output", "stop_command"] {
             assert!(!tools.contains(&gone.to_string()), "{gone}");
         }
         assert!(tools.contains(&"read_file".to_string()));
@@ -649,11 +765,109 @@ mod tests {
         ));
     }
 
+    /// Subagent 1's request to run `command`, as tool call `id`.
+    fn asks_to_run(id: u64, command: &str) -> Event {
+        Event::ApprovalRequested {
+            id,
+            change: Change::RunCommand {
+                command: command.into(),
+                background: false,
+            },
+            always: vec![format!("run_command({command} *)")],
+            subagent: Some(1),
+        }
+    }
+
+    fn run_command(command: &str) -> ResponseTemplate {
+        let args = json!({ "command": command }).to_string();
+        tool_calls(&[("t1", "run_command", &args)])
+    }
+
+    fn approval(id: u64, approve: bool, reason: Option<&str>, always: bool) -> Command {
+        Command::Approval {
+            id,
+            approve,
+            reason: reason.map(str::to_string),
+            always,
+        }
+    }
+
+    /// The next event, a subagent's end: its result and whether it failed.
+    async fn finished(handle: &mut SessionHandle) -> (String, bool) {
+        match next_event(handle).await {
+            Event::SubagentFinished { result, failed, .. } => (result, failed),
+            event => panic!("not a subagent's end: {event:?}"),
+        }
+    }
+
+    /// Whether no event comes for a while.
+    async fn quiet(handle: &mut SessionHandle) -> bool {
+        tokio::time::timeout(Duration::from_millis(200), handle.events.recv())
+            .await
+            .is_err()
+    }
+
+    /// A session whose background subagent asks to run `command` after the
+    /// first turn.
+    async fn asking(server: &MockServer, dir: &TempDir, command: &str) -> SessionHandle {
+        let mut handle = spawn_started(agent(server, dir.path())).await;
+        respond(server, start_in_background()).await;
+        respond(server, reply(&["On it."])).await;
+        respond_to_subagent(server, run_command(command)).await;
+        prompt(&mut handle, "go").await;
+        handle
+    }
+
     #[tokio::test]
-    async fn a_background_subagent_runs_what_needs_no_asking_and_is_refused_the_rest() {
+    async fn a_background_subagents_call_asks_between_turns_and_runs_once_approved() {
         let server = MockServer::start().await;
         let dir = TempDir::new().unwrap();
-        std::fs::write(dir.path().join("notes.txt"), "remember the milk\n").unwrap();
+        let mut handle = spawn_started(agent(&server, dir.path())).await;
+        respond(&server, start_in_background()).await;
+        // The turn outlasts the request, which waits for its end.
+        respond(
+            &server,
+            reply(&["On it."]).set_delay(Duration::from_millis(500)),
+        )
+        .await;
+        respond_to_subagent(&server, run_command("touch flashed")).await;
+        respond_to_subagent(&server, reply(&["Flashed."])).await;
+
+        let events = prompt(&mut handle, "go").await;
+        assert_eq!(events.last(), Some(&end(StopReason::EndTurn)));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::ApprovalRequested { .. })),
+            "{events:?}"
+        );
+
+        assert_eq!(
+            next_event(&mut handle).await,
+            asks_to_run(2, "touch flashed")
+        );
+        // An answer to another call does nothing.
+        handle
+            .commands
+            .send(approval(1, true, None, false))
+            .await
+            .unwrap();
+        assert!(quiet(&mut handle).await);
+        assert!(!dir.path().join("flashed").exists());
+
+        handle
+            .commands
+            .send(approval(2, true, None, false))
+            .await
+            .unwrap();
+        assert_eq!(finished(&mut handle).await, ("Flashed.".into(), false));
+        assert!(dir.path().join("flashed").exists());
+    }
+
+    #[tokio::test]
+    async fn a_background_subagent_still_hears_what_is_denied() {
+        let server = MockServer::start().await;
+        let dir = TempDir::new().unwrap();
         let agent = Agent {
             permissions: Permissions {
                 deny: vec!["run_command(git push*)".parse().unwrap()],
@@ -667,48 +881,253 @@ mod tests {
         respond_to_subagent(
             &server,
             tool_calls(&[
-                ("t1", "read_file", r#"{"path":"notes.txt"}"#),
-                ("t2", "write_file", r#"{"path":"new.txt","content":"x"}"#),
-                ("t3", "run_command", r#"{"command":"git push"}"#),
+                ("t1", "run_command", r#"{"command":"git push"}"#),
                 (
-                    "t4",
+                    "t2",
                     "run_command",
                     r#"{"command":"echo hi","background":true}"#,
                 ),
             ]),
         )
         .await;
-        respond_to_subagent(&server, reply(&["Read it; couldn't write."])).await;
+        respond_to_subagent(&server, reply(&["Couldn't."])).await;
 
-        let events = prompt(&mut handle, "go").await;
-        assert!(
-            !events
-                .iter()
-                .any(|event| matches!(event, Event::ApprovalRequested { .. })),
-            "{events:?}"
-        );
-        let Event::SubagentFinished { result, .. } = next_event(&mut handle).await else {
-            panic!("not the task's end");
-        };
-        assert_eq!(result, "Read it; couldn't write.");
+        prompt(&mut handle, "go").await;
+        assert_eq!(finished(&mut handle).await, ("Couldn't.".into(), false));
 
         let (messages, _) = subagent_requests(&server).await;
         let outputs: Vec<&str> = messages[1].as_array().unwrap()[2..]
             .iter()
             .map(|message| message["content"].as_str().unwrap())
             .collect();
-        assert!(outputs[0].contains("remember the milk"), "{outputs:?}");
         assert_eq!(
-            outputs[1..],
+            outputs,
             [
-                "error: needs approval, which a background subagent can't ask for; do it \
-                 another way or say so in your report",
                 "error: denied by the rule run_command(git push*); it won't run, so do it \
                  another way or ask the user",
                 "error: background commands can't be started here; run it without background",
             ]
         );
-        assert!(!dir.path().join("new.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn rejecting_a_background_subagents_call_ends_it_and_a_reason_lets_it_go_on() {
+        let server = MockServer::start().await;
+        let dir = TempDir::new().unwrap();
+        let mut handle = asking(&server, &dir, "make flash").await;
+        assert_eq!(next_event(&mut handle).await, asks_to_run(2, "make flash"));
+        handle
+            .commands
+            .send(approval(2, false, None, false))
+            .await
+            .unwrap();
+        assert_eq!(
+            finished(&mut handle).await,
+            ("the user rejected run_command `make flash`".into(), true)
+        );
+        respond(&server, reply(&["Ok."])).await;
+        prompt(&mut handle, "and?").await;
+        assert_eq!(
+            last_output(&server, 2).await,
+            format!(
+                "[Background subagent 1 (\"{TASK}\") failed: the user rejected run_command \
+                 `make flash`]\n\nand?"
+            )
+        );
+
+        let server = MockServer::start().await;
+        let mut handle = asking(&server, &dir, "make flash").await;
+        respond_to_subagent(&server, reply(&["Not flashed: no board."])).await;
+        next_event(&mut handle).await;
+        let no = approval(2, false, Some("no board"), false);
+        handle.commands.send(no).await.unwrap();
+        assert_eq!(
+            finished(&mut handle).await,
+            ("Not flashed: no board.".into(), false)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_prompt_withdraws_a_request_and_it_comes_again_after_the_turn() {
+        let server = MockServer::start().await;
+        let dir = TempDir::new().unwrap();
+        let mut handle = asking(&server, &dir, "touch flashed").await;
+        assert_eq!(
+            next_event(&mut handle).await,
+            asks_to_run(2, "touch flashed")
+        );
+
+        // Status tells what it waits for, and an answer during the turn is
+        // an old one.
+        call_then_ok(&server, "subagent_status", r#"{"id":1}"#).await;
+        let events = prompt_replying(&mut handle, "how's it going?", |event| match event {
+            Event::ToolCallStarted { .. } => vec![approval(2, true, None, false)],
+            _ => vec![],
+        })
+        .await;
+        assert_eq!(events.last(), Some(&end(StopReason::EndTurn)));
+        let status = last_output(&server, 3).await;
+        assert!(
+            status.as_str().unwrap().ends_with(
+                "Latest step: run_command `touch flashed` · waiting for the user's approval."
+            ),
+            "{status}"
+        );
+        assert!(!dir.path().join("flashed").exists());
+
+        assert_eq!(
+            next_event(&mut handle).await,
+            asks_to_run(2, "touch flashed")
+        );
+        respond_to_subagent(&server, reply(&["Flashed."])).await;
+        handle
+            .commands
+            .send(approval(2, true, None, false))
+            .await
+            .unwrap();
+        assert_eq!(finished(&mut handle).await, ("Flashed.".into(), false));
+        assert!(dir.path().join("flashed").exists());
+    }
+
+    #[tokio::test]
+    async fn two_background_subagents_ask_one_at_a_time() {
+        let server = MockServer::start().await;
+        let dir = TempDir::new().unwrap();
+        let mut handle = spawn_started(agent(&server, dir.path())).await;
+        let args = json!({ "task": TASK, "background": true }).to_string();
+        let both = [
+            ("c1", "run_subagent", args.as_str()),
+            ("c2", "run_subagent", args.as_str()),
+        ];
+        respond(&server, tool_calls(&both)).await;
+        respond(&server, reply(&["On it."])).await;
+        for _ in 0..2 {
+            respond_to_subagent(&server, run_command("make flash")).await;
+        }
+        for _ in 0..2 {
+            respond_to_subagent(&server, reply(&["Not now."])).await;
+        }
+        prompt(&mut handle, "go").await;
+
+        let Event::ApprovalRequested { id, subagent, .. } = next_event(&mut handle).await else {
+            panic!("not a request");
+        };
+        assert!(quiet(&mut handle).await, "the other waits its turn");
+        let no = |id| approval(id, false, Some("not now"), false);
+        handle.commands.send(no(id)).await.unwrap();
+
+        // The other's request and this one's end come in either order.
+        let mut askers = vec![subagent.unwrap()];
+        for _ in 0..2 {
+            match next_event(&mut handle).await {
+                Event::ApprovalRequested { id, subagent, .. } => {
+                    askers.push(subagent.unwrap());
+                    handle.commands.send(no(id)).await.unwrap();
+                }
+                Event::SubagentFinished { result, .. } => assert_eq!(result, "Not now."),
+                event => panic!("{event:?}"),
+            }
+        }
+        finished(&mut handle).await;
+        askers.sort();
+        assert_eq!(askers, [1, 2]);
+    }
+
+    #[tokio::test]
+    async fn always_between_turns_is_saved_with_the_next_turn() {
+        let server = MockServer::start().await;
+        let dir = TempDir::new().unwrap();
+        let root = TempDir::new().unwrap();
+        let store = Store::new(root.path(), dir.path(), "test-model");
+        let mut handle =
+            spawn_saving(agent(&server, dir.path()), store, Saved::default(), ()).await;
+        respond(&server, start_in_background()).await;
+        respond(&server, reply(&["On it."])).await;
+        respond_to_subagent(&server, run_command("ls")).await;
+        respond_to_subagent(&server, reply(&["Listed."])).await;
+        prompt(&mut handle, "go").await;
+        next_event(&mut handle).await;
+
+        handle
+            .commands
+            .send(approval(2, true, None, true))
+            .await
+            .unwrap();
+        let rule = Event::RuleAdded {
+            rule: "run_command(ls *)".into(),
+        };
+        assert_eq!(next_event(&mut handle).await, rule);
+        finished(&mut handle).await;
+        respond(&server, reply(&["Ok."])).await;
+        prompt(&mut handle, "thanks").await;
+
+        drop(handle.commands);
+        while handle.events.recv().await.is_some() {}
+        let (_, saved) = Store::open(root.path(), dir.path(), "test-model", &Resume::Latest)
+            .unwrap()
+            .unwrap();
+        assert!(saved.past.contains(&Past::Event(rule)));
+    }
+
+    #[tokio::test]
+    async fn a_subagents_question_reaches_the_user_waiting_or_in_the_background() {
+        let server = MockServer::start().await;
+        let dir = TempDir::new().unwrap();
+        let ask = tool_calls(&[("t1", "ask_user", r#"{"question":"Which port?"}"#)]);
+        let answer = |id| Command::Answer {
+            id,
+            answer: Some("ttyUSB0".into()),
+        };
+        let mut handle = spawn_started(agent(&server, dir.path())).await;
+        respond(&server, start_in_background()).await;
+        respond(&server, reply(&["On it."])).await;
+        respond_to_subagent(&server, ask.clone()).await;
+        respond_to_subagent(&server, reply(&["Used ttyUSB0."])).await;
+        prompt(&mut handle, "go").await;
+        assert_eq!(
+            next_event(&mut handle).await,
+            Event::QuestionAsked {
+                id: 2,
+                question: "Which port?".into(),
+                subagent: Some(1),
+            }
+        );
+        handle.commands.send(answer(2)).await.unwrap();
+        assert_eq!(finished(&mut handle).await, ("Used ttyUSB0.".into(), false));
+        let (messages, _) = subagent_requests(&server).await;
+        let heard = messages[1].as_array().unwrap().last().unwrap();
+        assert_eq!(heard["content"], "ttyUSB0");
+
+        // Waiting for it, the question comes in the turn.
+        respond(&server, run_subagent()).await;
+        respond(&server, reply(&["Ok."])).await;
+        respond_to_subagent(&server, ask).await;
+        respond_to_subagent(&server, reply(&["Used it."])).await;
+        let events = prompt_replying(&mut handle, "again", |event| match event {
+            Event::QuestionAsked {
+                id, subagent: None, ..
+            } => vec![answer(*id)],
+            _ => vec![],
+        })
+        .await;
+        assert!(events.contains(&Event::ToolCallFinished {
+            id: 3,
+            result: ToolResult::Output("Used it.".into()),
+        }));
+    }
+
+    #[tokio::test]
+    async fn stopping_a_background_subagent_drops_its_request() {
+        let server = MockServer::start().await;
+        let dir = TempDir::new().unwrap();
+        let mut handle = asking(&server, &dir, "make flash").await;
+        next_event(&mut handle).await;
+
+        call_then_ok(&server, "stop_subagent", r#"{"id":1}"#).await;
+        prompt(&mut handle, "stop it").await;
+
+        assert_eq!(finished(&mut handle).await, ("stopped".into(), true));
+        assert!(quiet(&mut handle).await, "not asked again");
     }
 
     #[tokio::test]
@@ -864,6 +1283,7 @@ mod tests {
                     new_text: "x".into(),
                 },
                 always: vec!["write_file(notes.md)".into()],
+                subagent: None,
             }
         );
         assert_eq!(

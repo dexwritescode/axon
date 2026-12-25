@@ -59,6 +59,12 @@ pub(crate) struct App {
     /// A question waiting for an answer; the question is already in the
     /// history and the input takes the answer.
     pub(crate) question: Option<Question>,
+    /// The background subagent the last approval or question came from,
+    /// between turns.
+    pub(crate) asker: Option<u64>,
+    /// What a background subagent asked while the input had text: shown once
+    /// it's empty, so what the user types can't answer it.
+    pub(crate) held: Option<Event>,
     /// Names of the tool calls started and not yet finished, by id.
     pub(crate) calls: HashMap<u64, String>,
     /// The first history row shown, or `None` to follow the bottom.
@@ -220,6 +226,8 @@ pub(crate) enum Committed {
     Change(Change),
     /// A question the model asked the user.
     Question(String),
+    /// The change or question after it comes from this background subagent.
+    Asks(u64),
     Error(String),
     Cancelled,
     /// The history was replaced by a summary: about `before` tokens, then `after`.
@@ -491,8 +499,24 @@ impl App {
             }
             return None;
         }
+        // The prompt withdraws it; it's asked again after the turn.
+        self.held = None;
         self.turn = Some(Turn::new(Instant::now()));
         Some(Action::Submit(prompt))
+    }
+
+    /// What a background subagent asked while the user typed, once the input
+    /// is empty and nothing else waits for them.
+    pub(crate) fn show_held(&mut self) -> Vec<Committed> {
+        let busy = self.turn.is_some()
+            || !self.input.is_empty()
+            || self.approval.is_some()
+            || self.reason.is_some()
+            || self.question.is_some();
+        match self.held.take_if(|_| !busy) {
+            Some(event) => self.on_event(event),
+            None => Vec::new(),
+        }
     }
 
     /// Queue the input, then cancel the turn so the queue is sent at once.
@@ -630,20 +654,50 @@ impl App {
                 }
                 committed
             }
-            Event::QuestionAsked { id, question } => {
+            // The prompt sent meanwhile withdrew it; it comes again after
+            // the turn.
+            Event::ApprovalRequested {
+                subagent: Some(_), ..
+            }
+            | Event::QuestionAsked {
+                subagent: Some(_), ..
+            } if self.turn.is_some() => Vec::new(),
+            Event::ApprovalRequested {
+                subagent: Some(_), ..
+            }
+            | Event::QuestionAsked {
+                subagent: Some(_), ..
+            } if !self.input.is_empty() => {
+                self.held = Some(event);
+                Vec::new()
+            }
+            Event::QuestionAsked {
+                id,
+                question,
+                subagent,
+            } => {
                 self.set_activity(Activity::Answering);
+                self.asker = subagent;
                 self.end_question();
                 let draft = mem::take(&mut self.input);
                 self.question = Some(Question { id, draft });
                 let mut committed = self.take_reply();
+                committed.extend(subagent.map(Committed::Asks));
                 committed.push(Committed::Question(question));
                 committed
             }
-            Event::ApprovalRequested { id, change, always } => {
+            Event::ApprovalRequested {
+                id,
+                change,
+                always,
+                subagent,
+            } => {
                 self.set_activity(Activity::Approving);
+                self.asker = subagent;
                 self.approval = Some(id);
                 self.always = always;
                 let mut committed = self.take_reply();
+                committed.extend(subagent.map(Committed::Asks));
                 committed.push(Committed::Change(change));
                 committed
             }
@@ -851,6 +905,104 @@ mod tests {
             ]
         );
         assert!(app.finished.is_none() && app.turn.is_none());
+    }
+
+    /// Background subagent 1 asks to run `make flash`, as tool call 7.
+    fn subagent_asks() -> Event {
+        Event::ApprovalRequested {
+            id: 7,
+            change: flash(),
+            always: vec![],
+            subagent: Some(1),
+        }
+    }
+
+    fn flash() -> Change {
+        Change::RunCommand {
+            command: "make flash".into(),
+            background: false,
+        }
+    }
+
+    #[test]
+    fn a_background_subagents_request_between_turns_takes_y_and_esc_puts_it_off() {
+        let mut app = App::default();
+        assert_eq!(
+            app.on_event(subagent_asks()),
+            [Committed::Asks(1), Committed::Change(flash())]
+        );
+        assert_eq!(
+            app.on_key(key(KeyCode::Char('y'))),
+            Some(Action::Answer {
+                id: 7,
+                approve: true,
+                reason: None,
+                always: false,
+            })
+        );
+
+        app.on_event(subagent_asks());
+        assert_eq!(app.on_key(key(KeyCode::Esc)), None, "nothing is sent");
+        assert_eq!(app.approval, None);
+        type_text(&mut app, "hi");
+        assert_eq!(
+            app.on_key(key(KeyCode::Enter)),
+            Some(Action::Submit("hi".into()))
+        );
+        // One that crossed the prompt was withdrawn by it.
+        assert_eq!(app.on_event(subagent_asks()), []);
+        assert_eq!(app.approval, None);
+    }
+
+    #[test]
+    fn a_background_subagents_question_takes_an_answer_between_turns() {
+        let mut app = App::default();
+        let asked = app.on_event(Event::QuestionAsked {
+            id: 7,
+            question: "Which port?".into(),
+            subagent: Some(1),
+        });
+        assert_eq!(
+            asked,
+            [
+                Committed::Asks(1),
+                Committed::Question("Which port?".into())
+            ]
+        );
+        type_text(&mut app, "ttyUSB0");
+        assert_eq!(
+            app.on_key(key(KeyCode::Enter)),
+            Some(Action::Reply {
+                id: 7,
+                answer: Some("ttyUSB0".into()),
+            })
+        );
+        assert!(app.turn.is_none());
+    }
+
+    #[test]
+    fn a_background_subagents_request_waits_for_an_empty_input() {
+        let mut app = App::default();
+        type_text(&mut app, "s");
+        assert_eq!(app.on_event(subagent_asks()), []);
+        type_text(&mut app, "y");
+        assert_eq!(app.input.text(), "sy", "typing goes on");
+        assert_eq!(app.show_held(), []);
+        app.on_key(key(KeyCode::Backspace));
+        app.on_key(key(KeyCode::Backspace));
+        assert_eq!(
+            app.show_held(),
+            [Committed::Asks(1), Committed::Change(flash())]
+        );
+        assert_eq!(app.approval, Some(7));
+
+        // Sent instead, the prompt withdraws it.
+        let mut app = App::default();
+        type_text(&mut app, "hi");
+        app.on_event(subagent_asks());
+        app.on_key(key(KeyCode::Enter));
+        app.on_event(END);
+        assert_eq!(app.show_held(), []);
     }
 
     #[test]
@@ -1299,6 +1451,7 @@ mod tests {
             id: 7,
             change: change(),
             always: vec![],
+            subagent: None,
         });
         app
     }
@@ -1353,6 +1506,7 @@ mod tests {
             id: 7,
             change: change(),
             always: vec![],
+            subagent: None,
         });
 
         assert_eq!(
@@ -1442,6 +1596,7 @@ mod tests {
             id: 8,
             change: change(),
             always: vec!["write_file(a.txt)".into()],
+            subagent: None,
         });
         assert_eq!(
             app.on_key(key(KeyCode::Char('a'))),
@@ -1585,6 +1740,7 @@ mod tests {
                 id: 7,
                 change: change(),
                 always: vec![],
+                subagent: None,
             });
 
             app.on_key(key(KeyCode::Char('n')));
@@ -1816,6 +1972,7 @@ mod tests {
         app.on_event(Event::QuestionAsked {
             id: 7,
             question: "Which colour?".into(),
+            subagent: None,
         });
         app
     }
@@ -1833,6 +1990,7 @@ mod tests {
         let asked = app.on_event(Event::QuestionAsked {
             id: 7,
             question: "Which colour?".into(),
+            subagent: None,
         });
 
         assert_eq!(started, [Committed::Agent("Let me check.".into())]);
