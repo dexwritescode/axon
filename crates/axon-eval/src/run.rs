@@ -743,11 +743,23 @@ pub(crate) mod tests {
             "{output}"
         );
         let pid = fs::read_to_string(root.path().join("child.pid")).unwrap();
-        let alive = std::process::Command::new("kill")
-            .args(["-0", pid.trim()])
-            .stderr(Stdio::null())
-            .status()
-            .unwrap();
-        assert!(!alive.success(), "the check's child is still running");
+        let alive = || {
+            std::process::Command::new("kill")
+                .args(["-0", pid.trim()])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        };
+        // Killed, it still counts as alive until init reaps it; one left
+        // running would be for 30 s.
+        let killed = Instant::now();
+        while alive() {
+            assert!(
+                killed.elapsed() < Duration::from_secs(2),
+                "the check's child is still running"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }
