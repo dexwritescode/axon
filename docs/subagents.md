@@ -47,8 +47,8 @@ Its tools are the session's, minus `run_subagent` (one level deep), `command_out
 fails (a model error, the request limit, a reply cut off at the token limit, no reply at all)
 reports why instead, and a waiting call fails with it.
 
-Its steps aren't shown or saved; only its approval requests, its questions (`ask_user`) and
-its report are.
+Its approval requests, its questions (`ask_user`) and its report reach the user; of its steps, only
+the latest is shown ([below](#seeing-what-one-does)), and none are saved.
 
 ## Permissions
 
@@ -95,6 +95,18 @@ subagents, the two tools a background command has:
 
 A stopped subagent's end isn't told to the model again (no notice before the next prompt). The
 frontend still gets `SubagentFinished`, with `stopped: true`.
+
+## Seeing what one does
+
+The TUI shows a subagent's latest step, its tool call with the first text argument, and nothing else
+of its work: the report is what matters, and `subagent_status` tells the model the rest.
+
+- **Waiting:** in the activity row: `Running subagent · grep fn turn… 12s`.
+- **In the background:** one line per running subagent above the activity row, gone when it ends:
+  `◆ subagent 1 · 2m 10s · run_command make flash`.
+
+Frontends get it as `SubagentStep`, sent at once, during turns too. It isn't saved, and isn't sent
+over ACP.
 
 ## When axon closes
 

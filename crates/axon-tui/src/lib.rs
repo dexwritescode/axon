@@ -149,7 +149,7 @@ async fn run_loop(
                 None => break,
             },
             event = events.recv() => Input::Session(event),
-            _ = ticks.tick(), if app.turn.is_some() => Input::Tick,
+            _ = ticks.tick(), if app.turn.is_some() || !app.subagents.is_empty() => Input::Tick,
         };
         if let Input::Session(Some(Event::TurnEnded { .. } | Event::History { .. })) = input {
             saved = true;

@@ -83,6 +83,7 @@ async fn run(
     let found = Restart::of(&saved.past);
     agent.background.number_after(found.last_command);
     agent.subagents.number_after(found.last_subagent);
+    agent.subagents.show_steps(&events);
     let mut unsaved = None;
     if !found.lost.is_empty() {
         unsaved = save(&mut store, found.lost.clone());

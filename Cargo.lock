@@ -375,6 +375,7 @@ dependencies = [
  "futures",
  "humantime",
  "ratatui",
+ "serde_json",
  "similar",
  "syntect",
  "thiserror",

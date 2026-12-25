@@ -145,6 +145,8 @@ impl Idle {
                                 Some(Command::Answer { id, answer })
                             }));
                         }
+                        // Not shown: ACP has no place for it.
+                        Some(Event::SubagentStep { .. }) => {}
                         Some(event) => events.early.push_back(event),
                         None => break,
                     },
@@ -430,6 +432,7 @@ impl Prompt<'_> {
                 | Event::Paused { .. }
                 | Event::CommandStarted { .. }
                 | Event::SubagentStarted { .. }
+                | Event::SubagentStep { .. }
                 | Event::CommandLost { .. }
                 | Event::SubagentLost { .. } => {}
                 // ACP session modes and "always" options come later.
@@ -1685,7 +1688,14 @@ mod tests {
         };
         test.core.send(question).await;
         received(&mut test.questioned).await;
-        // Other news still comes while it's open.
+        // Other news still comes while it's open; a step isn't shown.
+        let step = Event::SubagentStep {
+            call: 1,
+            id: Some(1),
+            name: "grep".into(),
+            args: "{}".into(),
+        };
+        test.core.send(step).await;
         test.core.send(command_finished_event(Exit::Code(0))).await;
         next_update(&mut test).await;
 

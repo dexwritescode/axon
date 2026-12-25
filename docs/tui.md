@@ -40,6 +40,8 @@ When the model sets a [plan](plan.md) (its `update_plan` tool), the history show
 
 ## Background commands and subagents
 
+While a background subagent runs, a line above the activity row says for how long and what it does now: `◆ subagent 1 · 2m 10s · run_command make flash`.
+
 When a [background command](acp.md#background-commands) or [background subagent](subagents.md#in-the-background) ends, the history shows a line with how it ended, `◆ command 1 exited with 2 · make` or `◆ subagent 1 finished · <task>`, then its last lines or its report. The model hears of it with your next prompt. In a resumed session, one that was still running when axon closed shows as `◆ subagent 1 was stopped when axon closed · <task>`; see [When axon closes](subagents.md#when-axon-closes).
 
 A background subagent that needs your approval or an answer asks when no turn runs, after a line `◆ subagent 1 asks:`. Y, A, N and typing an answer work as in a turn; Esc puts it off until after your next prompt. If you're typing when it asks, it waits until you send or clear the input. See [Asking from the background](subagents.md#asking-from-the-background).
