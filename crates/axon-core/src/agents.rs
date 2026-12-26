@@ -29,6 +29,8 @@ pub struct NamedAgent {
     /// Each job gets a git worktree of `cwd`'s project, on a branch of its
     /// own, instead of working in `cwd`.
     pub worktree: bool,
+    /// Its jobs always run in the background, whatever the model asks for.
+    pub background: bool,
 }
 
 /// The named agents of a session.
@@ -70,6 +72,12 @@ impl Agents {
         self.agents.iter().any(|named| named.config.worktree)
     }
 
+    /// Whether the agent `name` always runs in the background.
+    pub(crate) fn background(&self, name: &str) -> bool {
+        let named = self.agents.iter().find(|named| named.config.name == name);
+        named.is_some_and(|named| named.config.background)
+    }
+
     /// Each one's name, and for the model its description and folder.
     pub(crate) fn listed(&self) -> Vec<(&str, String)> {
         let named = self.agents.iter().map(|named| &named.config);
@@ -83,8 +91,12 @@ impl Agents {
                     Some(cwd) => format!(" (works in {})", cwd.display()),
                     None => String::new(),
                 };
+                let background = match config.background {
+                    true => " (always runs in the background)",
+                    false => "",
+                };
                 let name = config.name.as_str();
-                (name, format!("{}{folder}", config.description))
+                (name, format!("{}{folder}{background}", config.description))
             })
             .collect()
     }
