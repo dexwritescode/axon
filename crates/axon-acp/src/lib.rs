@@ -448,8 +448,18 @@ impl Prompt<'_> {
                 | Event::SubagentStep { .. }
                 | Event::CommandLost { .. }
                 | Event::SubagentLost { .. } => {}
-                Event::SubagentStarted { id, agent, .. } => {
+                Event::SubagentStarted {
+                    id, call, agent, ..
+                } => {
                     events.agents.extend(agent.map(|name| (id, name)));
+                    // For clients to follow it: the call's arguments don't
+                    // say, for an agent that always runs in the background.
+                    let fields = ToolCallUpdateFields::new()
+                        .raw_output(serde_json::json!({ "subagent": id }));
+                    self.update(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                        call.to_string(),
+                        fields,
+                    )))?
                 }
                 // ACP session modes and "always" options come later.
                 Event::ModeChanged { .. } | Event::RuleAdded { .. } => {}
@@ -1658,6 +1668,16 @@ mod tests {
         };
         test.core.send(end).await;
         response(pending).await.unwrap();
+        // The client hears which call it is.
+        let SessionUpdate::ToolCallUpdate(update) = next_update(&mut test).await else {
+            panic!("not a tool call's update");
+        };
+        assert_eq!(update.tool_call_id.to_string(), "4");
+        assert_eq!(
+            update.fields.raw_output,
+            Some(serde_json::json!({"subagent": 1}))
+        );
+        assert_eq!(update.fields.status, None);
 
         test.core.send(subagent_asks(7)).await;
         let asked = received(&mut test.asked).await;

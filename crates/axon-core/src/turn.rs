@@ -638,6 +638,10 @@ impl Agent {
                     agent: name,
                     worktree,
                 }) => {
+                    let background = background
+                        || name
+                            .as_ref()
+                            .is_some_and(|name| self.agents.background(name));
                     let agent = match &name {
                         None if worktree.is_some() => {
                             Err("worktree goes with agent; leave it out or name one".into())

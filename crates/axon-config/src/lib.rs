@@ -339,6 +339,8 @@ struct AgentEntry {
     permissions: PermissionsEntry,
     #[serde(default)]
     worktree: bool,
+    #[serde(default)]
+    background: bool,
 }
 
 /// The `[permissions]` table: rules like `run_command(cargo test*)`, and
@@ -527,6 +529,7 @@ fn named_agent(
         tools: entry.tools,
         permissions: permissions(&entry.permissions)?,
         worktree: entry.worktree,
+        background: entry.background,
     })
 }
 
@@ -1310,7 +1313,7 @@ command = "/bin/other"
     fn a_profiles_agents_are_read() {
         let home = |name: &str| (name == "HOME").then(|| "/home/u".to_string());
         let text = "tools = ['run_subagent']\n\
-            [agents.axon-coder]\ndescription = ' Changes axon '\ncwd = '~/source/axon'\nworktree = true\n\
+            [agents.axon-coder]\ndescription = ' Changes axon '\ncwd = '~/source/axon'\nworktree = true\nbackground = true\n\
             system_prompt = 'Be brief.'\ntools = ['read_file']\n\
             [agents.axon-coder.permissions]\nmode = 'auto'\ndeny = ['run_command(git push*)']\n\
             [agents.reader]\ndescription = 'Finds things'";
@@ -1330,6 +1333,7 @@ command = "/bin/other"
                         mode: PermissionMode::Auto,
                     },
                     worktree: true,
+                    background: true,
                 },
                 NamedAgent {
                     name: "reader".into(),
@@ -1339,6 +1343,7 @@ command = "/bin/other"
                     tools: None,
                     permissions: Permissions::default(),
                     worktree: false,
+                    background: false,
                 },
             ]
         );

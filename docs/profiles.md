@@ -147,6 +147,7 @@ deny = ["run_command(git push*)"]
 | `system_prompt` | Its system prompt. Left out, it's Axon's own, not the profile's |
 | `tools` | The built-in tools it gets. Left out, all of them |
 | `worktree` | `true` gives each job a git worktree and a branch of its own; see [Worktrees](#worktrees). `false` by default |
+| `background` | `true` runs its jobs in the [background](subagents.md#in-the-background) always, also when the model asks to wait. `false` by default: the model chooses |
 | `permissions` | Its rules and mode, as [above](#permissions). Left out, everything asks |
 
 - The user's instructions and its folder's `AGENTS.md` are added to its prompt.

@@ -24,7 +24,8 @@ and `stop_subagent` with it ([below](#status-and-stop)).
   only when the profile has agents.
 - `worktree`: for an agent that works in [worktrees](profiles.md#worktrees), the name of one an
   earlier job left, to go on with that work. The agent starts with a fresh context.
-- `background` (default `false`): run it while the conversation goes on, instead of waiting.
+- `background` (default `false`): run it while the conversation goes on, instead of waiting. An agent
+  with [`background = true`](profiles.md#agents) in the profile always does.
 
 The subagent is the same either way. What differs is the conversation's side:
 
@@ -167,5 +168,6 @@ Like a [background command](acp.md#background-commands):
     or `was stopped` instead of `finished`), then the report.
   - Over ACP it's a `tool_call_update` on the `run_subagent` call: status `completed` (or
     `failed`), with the report as its content (`Stopped` for a stopped one), and `rawOutput`
-    `{"stopped": true}` or `false`, so a client can tell a stop from a failure. ACP has no turns the agent starts by itself, so to
+    `{"stopped": true}` or `false`, so a client can tell a stop from a failure. When it starts, an
+    update with `rawOutput` `{"subagent": 1}` says the call is background subagent 1. ACP has no turns the agent starts by itself, so to
     let the model act on it, the client sends a prompt, such as "A background subagent finished."

@@ -1102,6 +1102,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_agent_set_to_the_background_never_makes_the_turn_wait() {
+        let server = MockServer::start().await;
+        let dir = TempDir::new().unwrap();
+        let named = |name: &str, background| NamedAgent {
+            name: name.into(),
+            description: "Reads".into(),
+            cwd: None,
+            system_prompt: None,
+            tools: None,
+            permissions: Permissions::default(),
+            worktree: false,
+            background,
+        };
+        let agents = Agents::new(vec![named("coder", true), named("reader", false)], None);
+        let listed = agents.listed();
+        assert_eq!(listed[0].1, "Reads (always runs in the background)");
+        assert_eq!(listed[1].1, "Reads");
+        let agent = Agent {
+            agents: Arc::new(agents),
+            ..agent(&server, dir.path())
+        };
+        let mut handle = spawn_started(agent).await;
+        // The model leaves background out, then says false.
+        for args in [
+            json!({ "task": TASK, "agent": "coder" }),
+            json!({ "task": TASK, "agent": "coder", "background": false }),
+        ] {
+            let args = args.to_string();
+            respond(&server, tool_calls(&[("c1", "run_subagent", &args)])).await;
+            respond(&server, reply(&["On it."])).await;
+            let slow = reply(&["Read."]).set_delay(Duration::from_millis(500));
+            respond_to_subagent(&server, slow).await;
+
+            let events = prompt(&mut handle, "go").await;
+
+            assert_eq!(events.last(), Some(&end(StopReason::EndTurn)));
+            assert!(
+                events
+                    .iter()
+                    .any(|event| matches!(event, Event::SubagentStarted { .. })),
+                "{events:?}"
+            );
+            assert_eq!(finished(&mut handle).await, ("Read.".into(), false));
+        }
+
+        // Another agent still makes it wait.
+        let args = json!({ "task": TASK, "agent": "reader" }).to_string();
+        respond(&server, tool_calls(&[("c1", "run_subagent", &args)])).await;
+        respond(&server, reply(&["Done."])).await;
+        respond_to_subagent(&server, reply(&["Read."])).await;
+        let events = prompt(&mut handle, "go").await;
+        assert!(events.contains(&Event::ToolCallFinished {
+            id: 3,
+            result: ToolResult::Output("Read.".into())
+        }));
+    }
+
+    #[tokio::test]
     async fn a_prompt_withdraws_a_request_and_it_comes_again_after_the_turn() {
         let server = MockServer::start().await;
         let dir = TempDir::new().unwrap();
@@ -1243,6 +1301,7 @@ mod tests {
                 mode,
             },
             worktree: false,
+            background: false,
         };
         Agent {
             system: "You are BUDDY.".into(),
@@ -1407,6 +1466,7 @@ mod tests {
                 ..Permissions::default()
             },
             worktree: true,
+            background: false,
         };
         Agent {
             agents: Arc::new(Agents::new(vec![coder], None)),
